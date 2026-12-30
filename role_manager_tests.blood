@@ -1,0 +1,135 @@
+/// Unit tests for `RoleManager`: hierarchies, max depth, multi-tenant domains,
+/// role/domain pattern matching, deletion justification, and cycle detection.
+namespace casbin
+
+test "role_manager basic hierarchy and delete" {
+    let rm: RoleManager = RoleManager.new(10u64)
+    rm.add_link("u1", "g1", .None)
+    rm.add_link("u2", "g1", .None)
+    rm.add_link("u3", "g2", .None)
+    rm.add_link("u4", "g2", .None)
+    rm.add_link("u4", "g3", .None)
+    rm.add_link("g1", "g3", .None)
+
+    assert rm.has_link("u1", "u1", .None)
+    assert rm.has_link("u1", "g1", .None)
+    assert !rm.has_link("u1", "g2", .None)
+    assert rm.has_link("u1", "g3", .None)
+    assert rm.has_link("u2", "g1", .None)
+    assert !rm.has_link("u2", "g2", .None)
+    assert rm.has_link("u2", "g3", .None)
+    assert !rm.has_link("u3", "g1", .None)
+    assert rm.has_link("u3", "g2", .None)
+    assert !rm.has_link("u3", "g3", .None)
+    assert rm.has_link("u4", "g2", .None)
+    assert rm.has_link("u4", "g3", .None)
+
+    let u1_roles: Vec<str> = rm.get_roles("u1", .None)
+    assert u1_roles == ["g1"]
+    let g1_users: Vec<str> = rm.get_users("g1", .None)
+    g1_users.sort()
+    assert g1_users == ["u1", "u2"]
+
+    rm.delete_link("g1", "g3", .None)?
+    assert !rm.has_link("u1", "g3", .None)
+    assert !rm.has_link("u2", "g3", .None)
+    assert rm.has_link("u4", "g3", .None)
+
+    // Deleting link for non-existent role fails
+    let err: Result<(), CasbinError> = try rm.delete_link("ghost", "g1", .None)
+    assert err.is_err()
+}
+
+test "role_manager max_hierarchy_level enforces depth cap" {
+    let rm: RoleManager = RoleManager.new(2u64)
+    rm.add_link("pg", "fb", .None)
+    rm.add_link("pg", "qc", .None)
+    rm.add_link("qc", "rand", .None)
+    rm.add_link("rand", "libc", .None)
+
+    assert rm.has_link("pg", "fb", .None)
+    assert rm.has_link("pg", "qc", .None)
+    assert rm.has_link("pg", "rand", .None)
+    // 3 hops away exceeds max_hierarchy_level = 2
+    assert !rm.has_link("pg", "libc", .None)
+    assert rm.has_link("qc", "libc", .None)
+}
+
+test "role_manager multi-tenant domains isolation" {
+    let rm: RoleManager = RoleManager.new(10u64)
+    rm.add_link("u1", "g1", .Some("domain1"))
+    rm.add_link("u2", "g1", .Some("domain1"))
+    rm.add_link("u3", "admin", .Some("domain2"))
+    rm.add_link("u4", "admin", .Some("domain2"))
+    rm.add_link("g1", "admin", .Some("domain1"))
+
+    assert rm.has_link("u1", "g1", .Some("domain1"))
+    assert !rm.has_link("u1", "g1", .Some("domain2"))
+    assert rm.has_link("u1", "admin", .Some("domain1"))
+    assert !rm.has_link("u1", "admin", .Some("domain2"))
+
+    assert rm.has_link("u3", "admin", .Some("domain2"))
+    assert !rm.has_link("u3", "admin", .Some("domain1"))
+
+    rm.delete_link("g1", "admin", .Some("domain1"))?
+    assert !rm.has_link("u1", "admin", .Some("domain1"))
+    assert rm.has_link("u3", "admin", .Some("domain2"))
+}
+
+test "role_manager pattern matching for roles and domains" {
+    let rm: RoleManager = RoleManager.new(10u64)
+    rm.set_role_matching_fn(.Some(key_match2))
+    rm.add_link("/book/:id", "book_group", .None)
+    rm.add_link("/pen/:id", "pen_group", .None)
+
+    assert rm.has_link("/book/1", "book_group", .None)
+    assert rm.has_link("/book/42", "book_group", .None)
+    assert !rm.has_link("/book/1", "pen_group", .None)
+    assert rm.has_link("/pen/9", "pen_group", .None)
+
+    // Domain pattern matching with `*`
+    let drm: RoleManager = RoleManager.new(10u64)
+    drm.set_domain_matching_fn(.Some(wildcard_match))
+    drm.add_link("alice", "admin", .Some("*"))
+    drm.add_link("bob", "admin", .Some("domain2"))
+    drm.add_link("admin", "super", .Some("domain1"))
+
+    assert drm.has_link("alice", "admin", .Some("domain1"))
+    assert drm.has_link("alice", "super", .Some("domain1"))
+    assert drm.has_link("alice", "admin", .Some("domain2"))
+    assert !drm.has_link("alice", "super", .Some("domain2"))
+    assert !drm.has_link("bob", "admin", .Some("domain1"))
+    assert drm.has_link("bob", "admin", .Some("domain2"))
+
+    // Delete link from pattern domain removes propagated edge unless justified elsewhere
+    drm.add_link("alice", "admin", .Some("domain2"))
+    drm.delete_link("alice", "admin", .Some("*"))?
+    assert !drm.has_link("alice", "admin", .Some("domain1"))
+    // Still justified directly in domain2!
+    assert drm.has_link("alice", "admin", .Some("domain2"))
+}
+
+test "role_manager cycle safety and cycle detection" {
+    let rm: RoleManager = RoleManager.new(10u64)
+    rm.add_link("a", "b", .None)
+    rm.add_link("b", "c", .None)
+    rm.add_link("a", "c", .None)
+    assert rm.detect_cycle().is_none()
+
+    let cyc1: RoleManager = RoleManager.new(10u64)
+    cyc1.add_link("a", "b", .None)
+    cyc1.add_link("b", "a", .None)
+    assert cyc1.detect_cycle() == .Some("a -> b -> a")
+    // BFS must still terminate safely and answer accurately!
+    assert cyc1.has_link("a", "b", .None)
+    assert cyc1.has_link("b", "a", .None)
+    assert !cyc1.has_link("a", "z", .None)
+
+    let cyc2: RoleManager = RoleManager.new(10u64)
+    cyc2.add_link("alice", "data2_admin", .None)
+    cyc2.add_link("data2_admin", "super_admin", .None)
+    cyc2.add_link("super_admin", "alice", .None)
+    assert cyc2.detect_cycle() == .Some("alice -> data2_admin -> super_admin -> alice")
+    assert cyc2.has_link("alice", "super_admin", .None)
+    assert !cyc2.has_link("alice", "nobody", .None)
+}

@@ -1,0 +1,789 @@
+/// Built-in Casbin matcher functions: `keyMatch`..`keyMatch5`, `keyGet`..`keyGet3`,
+/// `regexMatch`, `ipMatch` (pure IPv4 + IPv6 CIDR), and `globMatch`.
+namespace casbin
+
+/// Internal regex compile helper using Blood's pure `regex` engine (`caps: []`, `0 unsafe`).
+priv fn compile_regex(func: str, pattern: str) -> regex.Matcher fails { CasbinError } {
+    try {
+        regex.Matcher.compile(pattern, regex.CompileOptions { budget: regex.BudgetMode.Runtime })?
+    } catch {
+        regex.Refused { .. } => fail CasbinError.InvalidPattern {
+            func: func.clone(),
+            message: "invalid regex pattern '${pattern}'",
+        },
+    }
+}
+
+/// Replaces every occurrence of `"/*"` with `"/.*"`.
+priv fn replace_slash_star(s: str) -> str {
+    if !s.contains("/*") { return s.clone() }
+    s.replace("/*", "/.*")
+}
+
+/// Returns `true` if `key1` matches the pattern `key2` (wildcard `*` matches suffix).
+pub fn key_match(key1: str, key2: str) -> bool {
+    let idx: Option<u64> = try { .Some(key2.find("*")?) } catch { NotFound {} => .None }
+    match idx {
+        .Some(i) => {
+            let prefix: view str = key2[0u64..i]
+            key1.starts_with(prefix)
+        },
+        .None => key1 == key2,
+    }
+}
+
+/// Returns the wildcard-matched suffix of `key1` against `key2`, or `""` if no match.
+pub fn key_get(key1: str, key2: str) -> str {
+    let idx: Option<u64> = try { .Some(key2.find("*")?) } catch { NotFound {} => .None }
+    match idx {
+        .Some(i) => {
+            let prefix: view str = key2[0u64..i]
+            if key1.len() > i && key1.starts_with(prefix) {
+                key1[i..key1.len()].clone()
+            } else {
+                ""
+            }
+        },
+        .None => "",
+    }
+}
+
+/// Fallible `keyMatch2`: supports `/*` and `:param` (including bare `:`) path segments.
+pub fn try_key_match2(key1: str, key2: str) -> bool fails { CasbinError } {
+    let s: str = replace_slash_star(key2)
+    let bytes: [u8] = s
+    let n: u64 = bytes.len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+    out.push_byte('^')
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == ':' {
+            i += 1u64
+            while i < n && bytes[i] != '/' {
+                i += 1u64
+            }
+            out.push_str("[^/]+")
+        } else {
+            out.push_byte(bytes[i])
+            i += 1u64
+        }
+    }
+    out.push_byte('$')
+    let pat: str = out.to_str() catch { std.Malformed {} => fail CasbinError.InvalidPattern { func: "keyMatch2", message: "invalid utf-8" } }
+    let m: regex.Matcher = compile_regex("keyMatch2", pat)?
+    regex.is_match(m, key1)
+}
+
+/// Determines whether `key1` matches `key2` (`/*` and `:param`), returning `false` on invalid regex.
+pub fn key_match2(key1: str, key2: str) -> bool {
+    try_key_match2(key1, key2) ?? false
+}
+
+/// Fallible `keyGet2`: extracts the path segment matched by `:path_var`.
+pub fn try_key_get2(key1: str, key2: str, path_var: str) -> str fails { CasbinError } {
+    let s: str = replace_slash_star(key2)
+    let bytes: [u8] = s
+    let n: u64 = bytes.len
+    let tokens: Vec<str> = Vec.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 32u64)
+    out.push_byte('^')
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == ':' && i + 1u64 < n && bytes[i + 1u64] != '/' {
+            let start: u64 = i + 1u64
+            i = start
+            while i < n && bytes[i] != '/' {
+                i += 1u64
+            }
+            let tok_idx: u64 = tokens.len()
+            tokens.push(s[start..i].clone())
+            out.push_str("(?P<casbinToken")
+            out.push_u64(tok_idx)
+            out.push_str(">[^/]+)")
+        } else {
+            out.push_byte(bytes[i])
+            i += 1u64
+        }
+    }
+    out.push_byte('$')
+    let pat: str = out.to_str() catch { std.Malformed {} => fail CasbinError.InvalidPattern { func: "keyGet2", message: "invalid utf-8" } }
+    let m: regex.Matcher = compile_regex("keyGet2", pat)?
+    extract_named_token(m, key1, tokens, path_var)
+}
+
+/// Extracts the value matched by `:path_var` in `key2`, or `""` if unmatched or invalid.
+pub fn key_get2(key1: str, key2: str, path_var: str) -> str {
+    try_key_get2(key1, key2, path_var) ?? ""
+}
+
+/// Fallible `keyMatch3`: supports `/*` and `{param}` (including `{}`) path segments.
+pub fn try_key_match3(key1: str, key2: str) -> bool fails { CasbinError } {
+    let s: str = replace_slash_star(key2)
+    let bytes: [u8] = s
+    let n: u64 = bytes.len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+    out.push_byte('^')
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == '{' {
+            // Greedy match for `\{[^/]*\}` within the current path segment.
+            let j: u64 = i + 1u64
+            let last_close: Option<u64> = .None
+            while j < n && bytes[j] != '/' {
+                if bytes[j] == '}' {
+                    last_close = .Some(j)
+                }
+                j += 1u64
+            }
+            if last_close is .Some(close_pos) {
+                out.push_str("[^/]+")
+                i = close_pos + 1u64
+            } else {
+                out.push_byte(bytes[i])
+                i += 1u64
+            }
+        } else {
+            out.push_byte(bytes[i])
+            i += 1u64
+        }
+    }
+    out.push_byte('$')
+    let pat: str = out.to_str() catch { std.Malformed {} => fail CasbinError.InvalidPattern { func: "keyMatch3", message: "invalid utf-8" } }
+    let m: regex.Matcher = compile_regex("keyMatch3", pat)?
+    regex.is_match(m, key1)
+}
+
+/// Determines whether `key1` matches `key2` (`/*` and `{param}`), returning `false` on error.
+pub fn key_match3(key1: str, key2: str) -> bool {
+    try_key_match3(key1, key2) ?? false
+}
+
+/// Fallible `keyGet3`: extracts the value matched by `{path_var}` (non-greedy within a segment).
+pub fn try_key_get3(key1: str, key2: str, path_var: str) -> str fails { CasbinError } {
+    let s: str = replace_slash_star(key2)
+    let bytes: [u8] = s
+    let n: u64 = bytes.len
+    let tokens: Vec<str> = Vec.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 32u64)
+    out.push_byte('^')
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == '{' {
+            // Non-greedy `\{[^/]+?\}`: find first '}' before '/'.
+            let j: u64 = i + 1u64
+            let found_close: Option<u64> = .None
+            while j < n && bytes[j] != '/' {
+                if bytes[j] == '}' {
+                    found_close = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            match found_close {
+                .Some(close_pos) if close_pos > i + 1u64 => {
+                    let tok_idx: u64 = tokens.len()
+                    tokens.push(s[(i + 1u64)..close_pos].clone())
+                    out.push_str("(?P<casbinToken")
+                    out.push_u64(tok_idx)
+                    out.push_str(">[^/]+?)")
+                    i = close_pos + 1u64
+                },
+                _ => {
+                    // Escape unclosed or empty `{` so regex treats it literally.
+                    out.push_str("\\{")
+                    i += 1u64
+                },
+            }
+        } else {
+            out.push_byte(bytes[i])
+            i += 1u64
+        }
+    }
+    out.push_byte('$')
+    let pat: str = out.to_str() catch { std.Malformed {} => fail CasbinError.InvalidPattern { func: "keyGet3", message: "invalid utf-8" } }
+    let m: regex.Matcher = compile_regex("keyGet3", pat)?
+    extract_named_token(m, key1, tokens, path_var)
+}
+
+/// Extracts the value matched by `{path_var}` in `key2`, or `""` if unmatched or invalid.
+pub fn key_get3(key1: str, key2: str, path_var: str) -> str {
+    try_key_get3(key1, key2, path_var) ?? ""
+}
+
+/// Fallible `keyMatch4`: like `keyMatch3` plus repeated `{param}` placeholders must capture identical values.
+pub fn try_key_match4(key1: str, key2: str) -> bool fails { CasbinError } {
+    let s: str = replace_slash_star(key2)
+    let bytes: [u8] = s
+    let n: u64 = bytes.len
+    let tokens: Vec<str> = Vec.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 32u64)
+    out.push_byte('^')
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == '{' {
+            let j: u64 = i + 1u64
+            let found_close: Option<u64> = .None
+            while j < n && bytes[j] != '/' {
+                if bytes[j] == '}' {
+                    found_close = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            match found_close {
+                .Some(close_pos) if close_pos > i + 1u64 => {
+                    let tok_idx: u64 = tokens.len()
+                    tokens.push(s[(i + 1u64)..close_pos].clone())
+                    out.push_str("(?P<casbinToken")
+                    out.push_u64(tok_idx)
+                    out.push_str(">[^/]+)")
+                    i = close_pos + 1u64
+                },
+                _ => {
+                    out.push_byte(bytes[i])
+                    i += 1u64
+                },
+            }
+        } else {
+            out.push_byte(bytes[i])
+            i += 1u64
+        }
+    }
+    out.push_byte('$')
+    let pat: str = out.to_str() catch { std.Malformed {} => fail CasbinError.InvalidPattern { func: "keyMatch4", message: "invalid utf-8" } }
+    let m: regex.Matcher = compile_regex("keyMatch4", pat)?
+    let Some(caps) = m.captures(key1) else { return false }
+    let seen: std.SecureMap<str, str> = std.SecureMap.with_key(casbin_sip_key())
+    let tlen: u64 = tokens.len()
+    for idx in 0u64..tlen {
+        let gname: str = "casbinToken${idx}"
+        let captured: view str = match caps.name(gname) {
+            .Some(sp) => key1[sp.lo..sp.hi],
+            .None => "",
+        }
+        let tok: view str = tokens[idx]
+        match seen.get_view_str(tok) {
+            .Some(prev) => {
+                if prev != captured { return false }
+            },
+            .None => {
+                let k_owned: str = tok.to_owned()
+                let v_owned: str = captured.to_owned()
+                seen.insert(move k_owned, move v_owned)
+            },
+        }
+    }
+    true
+}
+
+/// Determines whether `key1` matches `key2` with consistent repeated `{param}` values.
+pub fn key_match4(key1: str, key2: str) -> bool {
+    try_key_match4(key1, key2) ?? false
+}
+
+/// Fallible `keyMatch5`: strips query parameters (`?.*`) from `key1`, then matches `/*` and `{param}`.
+pub fn try_key_match5(key1: str, key2: str) -> bool fails { CasbinError } {
+    let q_idx: Option<u64> = try { .Some(key1.find("?")?) } catch { NotFound {} => .None }
+    let path1: view str = match q_idx {
+        .Some(pos) => key1[0u64..pos],
+        .None => key1,
+    }
+    let s: str = replace_slash_star(key2)
+    let bytes: [u8] = s
+    let n: u64 = bytes.len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+    out.push_byte('^')
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == '{' {
+            let j: u64 = i + 1u64
+            let found_close: Option<u64> = .None
+            while j < n && bytes[j] != '/' {
+                if bytes[j] == '}' {
+                    found_close = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            match found_close {
+                .Some(close_pos) if close_pos > i + 1u64 => {
+                    out.push_str("[^/]+")
+                    i = close_pos + 1u64
+                },
+                _ => {
+                    out.push_byte(bytes[i])
+                    i += 1u64
+                },
+            }
+        } else {
+            out.push_byte(bytes[i])
+            i += 1u64
+        }
+    }
+    out.push_byte('$')
+    let pat: str = out.to_str() catch { std.Malformed {} => fail CasbinError.InvalidPattern { func: "keyMatch5", message: "invalid utf-8" } }
+    let m: regex.Matcher = compile_regex("keyMatch5", pat)?
+    regex.is_match(m, path1)
+}
+
+/// Determines whether `key1` (ignoring query string) matches `key2`.
+pub fn key_match5(key1: str, key2: str) -> bool {
+    try_key_match5(key1, key2) ?? false
+}
+
+/// Helper to extract the first captured named token matching `path_var`.
+priv fn extract_named_token(m: regex.Matcher, hay: str, tokens: Vec<str>, path_var: str) -> str {
+    let Some(caps) = m.captures(hay) else { return "" }
+    let tlen: u64 = tokens.len()
+    for i in 0u64..tlen {
+        if tokens[i] == path_var {
+            let gname: str = "casbinToken${i}"
+            return match caps.name(gname) {
+                .Some(sp) => hay[sp.lo..sp.hi].clone(),
+                .None => "",
+            }
+        }
+    }
+    ""
+}
+
+/// Fallible `regexMatch`: returns `true` if `key1` matches regular expression `key2`.
+pub fn try_regex_match(key1: str, key2: str) -> bool fails { CasbinError } {
+    let m: regex.Matcher = compile_regex("regexMatch", key2)?
+    regex.is_match(m, key1)
+}
+
+/// Returns `true` if `key1` matches regular expression `key2`, or `false` on invalid pattern.
+pub fn regex_match(key1: str, key2: str) -> bool {
+    try_regex_match(key1, key2) ?? false
+}
+
+// ============================================================================
+// Pure IPv4 + IPv6 + CIDR Matcher (`ipMatch`)
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+priv enum IpAddr {
+    V4 { bits: u32 },
+    V6 { hi: u64, lo: u64 },
+}
+
+/// Canonicalizes IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to `IpAddr.V4`.
+/// IPv4-compatible addresses (`::a.b.c.d`) remain `IpAddr.V6`.
+priv fn ip_canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        .V4 { bits } => IpAddr.V4 { bits },
+        .V6 { hi, lo } => {
+            if hi == 0u64 && (lo >> 32u64) == 0x0000_FFFFu64 {
+                IpAddr.V4 { bits: (lo & 0xFFFF_FFFFu64).to_u32() }
+            } else {
+                IpAddr.V6 { hi, lo }
+            }
+        },
+    }
+}
+
+/// Parses an IPv4 dotted-quad address strictly (`0..=255`, no leading zeros like `01`).
+priv fn parse_ipv4(bytes: [u8]) -> Option<u32> {
+    let n: u64 = bytes.len
+    if n < 7u64 || n > 15u64 { return .None }
+    let acc: u32 = 0u32
+    let part: u64 = 0u64
+    let i: u64 = 0u64
+    while part < 4u64 {
+        if i >= n { return .None }
+        let start: u64 = i
+        let val: u32 = 0u32
+        while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+            let d: u32 = (bytes[i] - '0').to_u32()
+            val = val * 10u32 + d
+            if val > 255u32 { return .None }
+            i += 1u64
+        }
+        let dlen: u64 = i - start
+        if dlen == 0u64 || (dlen > 1u64 && bytes[start] == '0') { return .None }
+        acc = (acc << 8u32) | val
+        if part < 3u64 {
+            if i >= n || bytes[i] != '.' { return .None }
+            i += 1u64
+        }
+        part += 1u64
+    }
+    if i != n { return .None }
+    .Some(acc)
+}
+
+/// Parses a single 1..=4 hex digit IPv6 16-bit group.
+priv fn parse_hex_u16(bytes: [u8], start: u64, end: u64) -> Option<u16> {
+    let len: u64 = end - start
+    if len == 0u64 || len > 4u64 { return .None }
+    let v: u16 = 0u16
+    for i in start..end {
+        let b: u8 = bytes[i]
+        let digit: u16 = if b >= '0' && b <= '9' {
+            (b - '0').to_u16()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u16()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u16()
+        } else {
+            return .None
+        }
+        v = (v << 4u16) | digit
+    }
+    .Some(v)
+}
+
+/// Parses an IPv6 address (supporting `::` zero compression and trailing IPv4-embedded notation).
+priv fn parse_ipv6(bytes: [u8]) -> Option<IpAddr> {
+    let n: u64 = bytes.len
+    if n < 2u64 { return .None }
+    let head: Vec<u16> = Vec.new()
+    let tail: Vec<u16> = Vec.new()
+    let has_compress: bool = false
+    let i: u64 = 0u64
+
+    if bytes[0u64] == ':' {
+        if n < 2u64 || bytes[1u64] != ':' { return .None }
+        has_compress = true
+        i = 2u64
+        if i == n {
+            return .Some(IpAddr.V6 { hi: 0u64, lo: 0u64 })
+        }
+    }
+
+    while i < n {
+        // Scan until next ':' or end of input.
+        let start: u64 = i
+        let has_dot: bool = false
+        while i < n && bytes[i] != ':' {
+            if bytes[i] == '.' { has_dot = true }
+            i += 1u64
+        }
+        if has_dot {
+            // Trailing IPv4 must be the last component.
+            if i != n { return .None }
+            let Some(v4) = parse_ipv4(bytes[start..n]) else { return .None }
+            let hi16: u16 = (v4 >> 16u32).to_u16()
+            let lo16: u16 = (v4 & 0xFFFFu32).to_u16()
+            if has_compress {
+                tail.push(hi16)
+                tail.push(lo16)
+            } else {
+                head.push(hi16)
+                head.push(lo16)
+            }
+            break
+        }
+        let Some(g) = parse_hex_u16(bytes, start, i) else { return .None }
+        if has_compress {
+            tail.push(g)
+        } else {
+            head.push(g)
+        }
+        if i == n { break }
+        // Consume ':'.
+        i += 1u64
+        if i == n {
+            // Trailing single ':' is invalid.
+            return .None
+        }
+        if bytes[i] == ':' {
+            if has_compress { return .None }
+            has_compress = true
+            i += 1u64
+            if i == n { break }
+        }
+    }
+
+    let total: u64 = head.len() + tail.len()
+    if has_compress {
+        if total >= 8u64 { return .None }
+    } else {
+        if total != 8u64 { return .None }
+    }
+
+    let groups: [u16; 8] = [0u16; 8]
+    for k in 0u64..head.len() {
+        groups[k] = head[k]
+    }
+    let tail_start: u64 = 8u64 - tail.len()
+    for k in 0u64..tail.len() {
+        groups[tail_start + k] = tail[k]
+    }
+
+    let hi: u64 = (groups[0u64].to_u64() << 48u64)
+        | (groups[1u64].to_u64() << 32u64)
+        | (groups[2u64].to_u64() << 16u64)
+        | groups[3u64].to_u64()
+    let lo: u64 = (groups[4u64].to_u64() << 48u64)
+        | (groups[5u64].to_u64() << 32u64)
+        | (groups[6u64].to_u64() << 16u64)
+        | groups[7u64].to_u64()
+    .Some(IpAddr.V6 { hi, lo })
+}
+
+/// Parses either an IPv4 or IPv6 address.
+priv fn parse_ip(s: str) -> Option<IpAddr> {
+    let bytes: [u8] = s
+    let has_colon: bool = for i in 0u64..bytes.len {
+        if bytes[i] == ':' { break true }
+    } else {
+        false
+    }
+    if has_colon {
+        parse_ipv6(bytes)
+    } else {
+        match parse_ipv4(bytes) {
+            .Some(bits) => .Some(IpAddr.V4 { bits }),
+            .None => .None,
+        }
+    }
+}
+
+/// Parses a strictly decimal CIDR prefix length (`0..=255`).
+priv fn parse_cidr_prefix(s: str) -> Option<u8> {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len
+    if n == 0u64 || n > 3u64 { return .None }
+    let v: u32 = 0u32
+    for i in 0u64..n {
+        let b: u8 = bytes[i]
+        if b < '0' || b > '9' { return .None }
+        v = v * 10u32 + (b - '0').to_u32()
+        if v > 255u32 { return .None }
+    }
+    .Some(v.to_u8())
+}
+
+/// Checks if two IPv4 addresses share the top `prefix` bits (`0 <= prefix <= 32`).
+priv fn ipv4_prefix_match(a: u32, b: u32, prefix: u8) -> bool {
+    if prefix == 0u8 { return true }
+    if prefix == 32u8 { return a == b }
+    let shift: u32 = 32u32 - prefix.to_u32()
+    (a >> shift) == (b >> shift)
+}
+
+/// Checks if two IPv6 addresses share the top `prefix` bits (`0 <= prefix <= 128`).
+priv fn ipv6_prefix_match(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64, prefix: u8) -> bool {
+    if prefix == 0u8 { return true }
+    if prefix == 64u8 { return a_hi == b_hi }
+    if prefix == 128u8 { return a_hi == b_hi && a_lo == b_lo }
+    if prefix < 64u8 {
+        let shift: u64 = 64u64 - prefix.to_u64()
+        return (a_hi >> shift) == (b_hi >> shift)
+    }
+    if a_hi != b_hi { return false }
+    let shift: u64 = 128u64 - prefix.to_u64()
+    (a_lo >> shift) == (b_lo >> shift)
+}
+
+/// Fallible `ipMatch`: matches `key1` (IP address) against `key2` (IP address or CIDR network).
+/// Supports IPv4, IPv6, and IPv4-mapped IPv6 (`::ffff:a.b.c.d`) canonicalization.
+pub fn try_ip_match(key1: str, key2: str) -> bool fails { CasbinError } {
+    let Some(raw_ip1) = parse_ip(key1) else {
+        fail CasbinError.InvalidPattern { func: "ipMatch", message: "'${key1}' is not an IP address" }
+    }
+    let ip1: IpAddr = ip_canonical(raw_ip1)
+
+    let slash_idx: Option<u64> = try { .Some(key2.find("/")?) } catch { NotFound {} => .None }
+    match slash_idx {
+        .None => {
+            let Some(raw_ip2) = parse_ip(key2) else {
+                fail CasbinError.InvalidPattern { func: "ipMatch", message: "'${key2}' is neither an IP address nor a CIDR" }
+            }
+            ip1 == ip_canonical(raw_ip2)
+        },
+        .Some(pos) => {
+            let addr_part: view str = key2[0u64..pos]
+            let pref_part: view str = key2[(pos + 1u64)..key2.len()]
+            let Some(ip2) = parse_ip(addr_part) else {
+                fail CasbinError.InvalidPattern { func: "ipMatch", message: "'${key2}' is neither an IP address nor a CIDR" }
+            }
+            let Some(prefix) = parse_cidr_prefix(pref_part) else {
+                fail CasbinError.InvalidPattern { func: "ipMatch", message: "'${key2}' has an invalid CIDR prefix" }
+            }
+            match ip2 {
+                .V4 { bits: net_v4 } => {
+                    if prefix > 32u8 {
+                        fail CasbinError.InvalidPattern { func: "ipMatch", message: "'${key2}' IPv4 prefix > 32" }
+                    }
+                    match ip1 {
+                        .V4 { bits: addr_v4 } => ipv4_prefix_match(addr_v4, net_v4, prefix),
+                        .V6 { .. } => false,
+                    }
+                },
+                .V6 { hi: net_hi, lo: net_lo } => {
+                    if prefix > 128u8 {
+                        fail CasbinError.InvalidPattern { func: "ipMatch", message: "'${key2}' IPv6 prefix > 128" }
+                    }
+                    // `::ffff:a.b.c.d/n` with `n >= 96` is the IPv4 network `a.b.c.d/(n - 96)`.
+                    if prefix >= 96u8 && net_hi == 0u64 && (net_lo >> 32u64) == 0x0000_FFFFu64 {
+                        let net_v4: u32 = (net_lo & 0xFFFF_FFFFu64).to_u32()
+                        let v4_prefix: u8 = prefix - 96u8
+                        return match ip1 {
+                            .V4 { bits: addr_v4 } => ipv4_prefix_match(addr_v4, net_v4, v4_prefix),
+                            .V6 { .. } => false,
+                        }
+                    }
+                    match ip1 {
+                        .V6 { hi: a_hi, lo: a_lo } => ipv6_prefix_match(a_hi, a_lo, net_hi, net_lo, prefix),
+                        .V4 { .. } => false,
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Returns `true` if IP `key1` matches IP or CIDR `key2`, or `false` on invalid input.
+pub fn ip_match(key1: str, key2: str) -> bool {
+    try_ip_match(key1, key2) ?? false
+}
+
+// ============================================================================
+// Linear-Time Glob Matcher (`globMatch`, literal_separator = true)
+// ============================================================================
+
+/// Appends `b` to `out`, escaping regex metacharacters.
+priv fn push_regex_escaped(mut out: std.bytes.Bytes, b: u8) {
+    if b == '.' || b == '+' || b == '*' || b == '?' || b == '(' || b == ')'
+        || b == '[' || b == ']' || b == '{' || b == '}' || b == '^' || b == '$'
+        || b == '|' || b == '\\'
+    {
+        out.push_byte('\\')
+    }
+    out.push_byte(b)
+}
+
+/// Compiles a glob pattern (with `literal_separator = true`) into an anchored regex string.
+priv fn glob_to_regex(pattern: str) -> str fails { CasbinError } {
+    let bytes: [u8] = pattern
+    let n: u64 = bytes.len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 2u64 + 8u64)
+    out.push_byte('^')
+    let i: u64 = 0u64
+    let brace_depth: u64 = 0u64
+
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == '\\' {
+            i += 1u64
+            if i >= n {
+                fail CasbinError.InvalidPattern { func: "globMatch", message: "trailing escape in '${pattern}'" }
+            }
+            push_regex_escaped(mut out, bytes[i])
+            i += 1u64
+        } else if b == '*' {
+            if i + 1u64 < n && bytes[i + 1u64] == '*' {
+                // Consume consecutive `*`.
+                let start_star: u64 = i
+                while i < n && bytes[i] == '*' { i += 1u64 }
+                let prev_ok: bool = start_star == 0u64 || bytes[start_star - 1u64] == '/'
+                let next_slash: bool = i < n && bytes[i] == '/'
+                if prev_ok && next_slash {
+                    // `**/` matches zero or more path segments.
+                    out.push_str("(?:.*/)?")
+                    i += 1u64
+                } else {
+                    out.push_str(".*")
+                }
+            } else {
+                out.push_str("[^/]*")
+                i += 1u64
+            }
+        } else if b == '?' {
+            out.push_str("[^/]")
+            i += 1u64
+        } else if b == '[' {
+            i += 1u64
+            if i >= n {
+                fail CasbinError.InvalidPattern { func: "globMatch", message: "unclosed character class in '${pattern}'" }
+            }
+            let negated: bool = false
+            if bytes[i] == '!' || bytes[i] == '^' {
+                negated = true
+                i += 1u64
+            }
+            let class_start: u64 = i
+            let closed: bool = false
+            let cls: std.bytes.Bytes = std.bytes.Bytes.new()
+            if negated {
+                cls.push_str("[^/")
+            } else {
+                cls.push_byte('[')
+            }
+            while i < n {
+                let c: u8 = bytes[i]
+                if c == ']' && i > class_start {
+                    closed = true
+                    i += 1u64
+                    break
+                }
+                if c == '\\' {
+                    i += 1u64
+                    if i >= n {
+                        fail CasbinError.InvalidPattern { func: "globMatch", message: "unclosed character class in '${pattern}'" }
+                    }
+                    cls.push_byte('\\')
+                    cls.push_byte(bytes[i])
+                    i += 1u64
+                } else if !negated && c == '/' {
+                    // With literal_separator = true, `/` cannot match inside positive class.
+                    i += 1u64
+                } else {
+                    if c == '[' || c == ']' || c == '\\' {
+                        cls.push_byte('\\')
+                    }
+                    cls.push_byte(c)
+                    i += 1u64
+                }
+            }
+            if !closed {
+                fail CasbinError.InvalidPattern { func: "globMatch", message: "unclosed character class in '${pattern}'" }
+            }
+            cls.push_byte(']')
+            let cls_str: str = cls.to_str() catch {
+                std.Malformed {} => fail CasbinError.InvalidPattern { func: "globMatch", message: "invalid utf-8" }
+            }
+            out.push_str(cls_str)
+        } else if b == '{' {
+            brace_depth += 1u64
+            out.push_str("(?:")
+            i += 1u64
+        } else if b == ',' && brace_depth > 0u64 {
+            out.push_byte('|')
+            i += 1u64
+        } else if b == '}' {
+            if brace_depth == 0u64 {
+                fail CasbinError.InvalidPattern { func: "globMatch", message: "unmatched '}' in '${pattern}'" }
+            }
+            brace_depth -= 1u64
+            out.push_byte(')')
+            i += 1u64
+        } else {
+            push_regex_escaped(mut out, b)
+            i += 1u64
+        }
+    }
+
+    if brace_depth != 0u64 {
+        fail CasbinError.InvalidPattern { func: "globMatch", message: "unclosed '{' in '${pattern}'" }
+    }
+    out.push_byte('$')
+    out.to_str() catch {
+        std.Malformed {} => fail CasbinError.InvalidPattern { func: "globMatch", message: "invalid utf-8" }
+    }
+}
+
+/// Fallible `globMatch`: matches `key1` against glob `key2` (`*` stays within segments, `**` crosses `/`).
+pub fn try_glob_match(key1: str, key2: str) -> bool fails { CasbinError } {
+    let regex_pat: str = glob_to_regex(key2)?
+    let m: regex.Matcher = compile_regex("globMatch", regex_pat)?
+    regex.is_match(m, key1)
+}
+
+/// Returns `true` if `key1` matches glob `key2`, or `false` on invalid glob pattern.
+pub fn glob_match(key1: str, key2: str) -> bool {
+    try_glob_match(key1, key2) ?? false
+}

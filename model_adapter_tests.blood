@@ -1,0 +1,192 @@
+/// Tests for PERM `.conf` INI parser, `Model`, `PolicyEffect`, and `CsvAdapter`.
+namespace casbin
+
+test "remove_comment preserves string literals" {
+    assert remove_comment("#") == ""
+    assert remove_comment("g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act || r.sub == \"root\" # root is the super user")
+        == "g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act || r.sub == \"root\""
+    assert remove_comment("r.obj == \"data#1\" && r.act == 'a#b' # note")
+        == "r.obj == \"data#1\" && r.act == 'a#b'"
+    assert remove_comment("r.obj == \"a\\\"#b\" # note")
+        == "r.obj == \"a\\\"#b\""
+}
+
+test "ini config parsing with multiline and comments" {
+    let text: str = """
+# test config
+debug = true
+url = act.wiki
+
+; redis config
+[redis]
+redis.key = push1,push2
+
+; mysql config
+[mysql]
+mysql.dev.host = 127.0.0.1
+mysql.master.host = 10.0.0.1
+mysql.master.note = "a#b;c" 'd#e' # note
+
+; math config
+[math]
+math.i64 = 64
+math.f64 = 64.1
+
+# multi-line test
+[multi1]
+name = r.sub==p.sub \\
+   &&r.obj==p.obj\\
+   \\
+[multi2]
+name = r.sub==p.sub \\
+   &&r.obj==p.obj
+
+[multi4]
+name = \\
+\\
+ \\
+
+[multi5]
+name = r.sub==p.sub \\
+   &&r.obj==p.obj\\
+   \\
+"""
+    let cfg: Config = Config.from_str(text)?
+    assert cfg.get("debug") == .Some("true")
+    assert cfg.get("mysql::mysql.master.host") == .Some("10.0.0.1")
+    assert cfg.get("mysql::mysql.master.note") == .Some("\"a#b;c\" 'd#e'")
+    assert cfg.get("math::math.i64") == .Some("64")
+    assert cfg.get("math::math.f64") == .Some("64.1")
+    assert cfg.get("multi1::name") == .Some("r.sub==p.sub&&r.obj==p.obj")
+    assert cfg.get("multi2::name") == .Some("r.sub==p.sub&&r.obj==p.obj")
+    assert cfg.get("multi4::name") == .Some("")
+    assert cfg.get("multi5::name") == .Some("r.sub==p.sub&&r.obj==p.obj")
+
+    cfg.add("other", "key1", "new test key")
+    assert cfg.get("other::key1") == .Some("new test key")
+    cfg.add("other", "key1", "test key")
+    assert cfg.get("other::key1") == .Some("test key")
+}
+
+test "parse_csv_line upstream suite" {
+    assert parse_csv_line("alice, domain1, data1, action1")
+        == .Some(["alice", "domain1", "data1", "action1"])
+    assert parse_csv_line("alice, \"domain1, domain2\", data1 , action1")
+        == .Some(["alice", "domain1, domain2", "data1", "action1"])
+    assert parse_csv_line(",") == .Some(["", ""])
+    assert parse_csv_line(" ").is_none()
+    assert parse_csv_line("#").is_none()
+    assert parse_csv_line(" # comment").is_none()
+    assert parse_csv_line("alice, \"domain1, domain2\", \"data1, data2\", action1")
+        == .Some(["alice", "domain1, domain2", "data1, data2", "action1"])
+    assert parse_csv_line("\" ") == .Some(["\""])
+    assert parse_csv_line("\" alice") == .Some(["\" alice"])
+    assert parse_csv_line("alice, \"domain1, domain2") == .Some(["alice", "\"domain1, domain2"])
+    assert parse_csv_line("\"\"") == .Some([""])
+    assert parse_csv_line("p, \"say \"\"hi\"\", bob\", \" data \", , x")
+        == .Some(["p", "say \"hi\", bob", " data ", "", "x"])
+    assert parse_csv_line("r.sub.Status == \"ACTIVE\", /data1, read")
+        == .Some(["r.sub.Status == \"ACTIVE\"", "/data1", "read"])
+}
+
+test "csv round-trip quoting and utf8 bom" {
+    let model_conf: str = """
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act
+
+[role_definition]
+g = _, _
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+"""
+    let m: Model = Model.from_str(model_conf)?
+    let rule: Vec<str> = ["alice, data", "data \"1\"", "read"]
+    assert m.add_policy("p", "p", rule.clone())
+    let csv: str = export_policy_csv(m)
+    assert csv == "p, \"alice, data\", \"data \"\"1\"\"\", read"
+
+    let e: Enforcer = Enforcer.from_str(model_conf, csv)?
+    assert e.get_policy() == [rule]
+    assert e.enforce(["alice, data", "data \"1\"", "read"])?
+
+    // UTF-8 BOM + CRLF policy text
+    let bom_csv: str = "\u{FEFF}p, alice, data1, read\r\ng, bob, alice\r\n"
+    let e2: Enforcer = Enforcer.from_str(model_conf, bom_csv)?
+    assert e2.enforce(["alice", "data1", "read"])?
+    assert e2.enforce(["bob", "data1", "read"])?
+}
+
+test "csv rejects missing policy type and rolls back" {
+    let model_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+"""
+    let e: Enforcer = Enforcer.from_str(model_conf, "p, alice, data1, read\n")?
+    let res: Result<(), CasbinError> = try e.load_policy_csv("p, carol, data3, read\n, bob, data2, write\n")
+    assert res.is_err()
+    // Original policy must be intact after rollback.
+    assert e.get_policy() == [["alice", "data1", "read"]]
+    assert e.enforce(["alice", "data1", "read"])?
+}
+
+test "policy_effect parser handles all five variants and errors" {
+    assert parse_policy_effect("some(where (p.eft == allow))")? == PolicyEffect.AllowOverride
+    assert parse_policy_effect("!some(where (p.eft == deny))")? == PolicyEffect.DenyOverride
+    assert parse_policy_effect("some(where (p.eft == allow)) && !some(where (p.eft == deny))")? == PolicyEffect.AllowAndDeny
+    assert parse_policy_effect("priority(p.eft) || deny")? == PolicyEffect.Priority
+    assert parse_policy_effect("subjectPriority(p.eft) || deny")? == PolicyEffect.SubjectPriority
+    assert parse_policy_effect("subjectPriority(p2.eft) || deny")? == PolicyEffect.SubjectPriority
+    assert parse_policy_effect("some(where (p_eft == allow))")? == PolicyEffect.AllowOverride
+
+    let bad: Result<PolicyEffect, CasbinError> = try parse_policy_effect("unknown_effect(p.eft)")
+    assert bad.is_err()
+}
+
+test "model policy management dedup and atomic batches" {
+    let m: Model = Model.new()
+    assert m.add_def("r", "r", "sub, obj, act")
+    assert m.add_def("p", "p", "sub, obj, act")
+    assert m.add_def("e", "e", "some(where (p.eft == allow))")
+    assert m.add_def("m", "m", "r.sub == p.sub && r.obj == p.obj && r.act == p.act")
+
+    assert m.add_policy("p", "p", ["alice", "data1", "read"])
+    assert !m.add_policy("p", "p", ["alice", "data1", "read"])
+    assert m.has_policy("p", "p", ["alice", "data1", "read"])
+
+    // Atomic batch fails if any rule already exists
+    let dup_batch: Vec<Vec<str>> = [["bob", "data2", "write"], ["alice", "data1", "read"]]
+    assert !m.add_policies("p", "p", move dup_batch)
+    assert !m.has_policy("p", "p", ["bob", "data2", "write"])
+
+    // Valid batch succeeds
+    let ok_batch: Vec<Vec<str>> = [["bob", "data2", "write"], ["carol", "data3", "read"]]
+    assert m.add_policies("p", "p", move ok_batch)
+    assert m.get_policy("p", "p").len() == 3u64
+
+    // Filtered query and removal
+    let filtered: Vec<Vec<str>> = m.get_filtered_policy("p", "p", 2u64, ["read"])
+    assert filtered.len() == 2u64
+
+    let rm_res: (bool, Vec<Vec<str>>) = m.remove_filtered_policy("p", "p", 2u64, ["read"])
+    assert rm_res.0
+    assert rm_res.1.len() == 2u64
+    assert m.get_policy("p", "p") == [["bob", "data2", "write"]]
+
+    // Atomic remove_policies fails if any rule is missing
+    let bad_rm: Vec<Vec<str>> = [["bob", "data2", "write"], ["missing", "x", "y"]]
+    assert !m.remove_policies("p", "p", bad_rm.view_of())
+    assert m.has_policy("p", "p", ["bob", "data2", "write"])
+}

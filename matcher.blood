@@ -1,0 +1,1459 @@
+/// Pre-compiled Casbin matcher lexer, parser, flat-arena AST, and borrow-first evaluator
+/// supporting RBAC (`g`/`g2`), ABAC (`r.sub.Age`, `eval`), all built-ins, and custom functions.
+namespace casbin
+
+/// Maximum parser/evaluator nesting depth to guard against malicious expressions.
+priv const MAX_EXPR_DEPTH: u64 = 128u64
+
+/// Maximum nested `eval(...)` recursion depth.
+priv const MAX_EVAL_DEPTH: u64 = 8u64
+
+/// Custom matcher function registered on an `Enforcer`.
+@derive(Copy)
+pub enum CustomFn {
+    /// Infallible custom function taking evaluated arguments and returning a `Value`.
+    Pure { pub func: fn([Value]) -> Value },
+    /// Fallible custom function returning `Result<Value, CasbinError>`.
+    Fallible { pub func: fn([Value]) -> Result<Value, CasbinError> },
+}
+
+/// Built-in Casbin functions dispatched statically without map lookup.
+@derive(Copy, std.Eq, std.Show)
+priv enum BuiltinKind {
+    KeyMatch,
+    KeyGet,
+    KeyMatch2,
+    KeyGet2,
+    KeyMatch3,
+    KeyGet3,
+    KeyMatch4,
+    KeyMatch5,
+    RegexMatch,
+    IpMatch,
+    GlobMatch,
+    Eval,
+}
+
+/// Unary operators in matcher expressions.
+@derive(Copy, std.Eq, std.Show)
+priv enum UnaryOp {
+    Not,
+    Neg,
+}
+
+/// Binary operators in matcher expressions.
+@derive(Copy, std.Eq, std.Show)
+priv enum BinaryOp {
+    Or,
+    And,
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    In,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}
+
+/// Flat-arena AST node stored in `CompiledMatcher.nodes`.
+priv enum ExprNode {
+    LitNull,
+    LitBool { value: bool },
+    LitInt { value: i64 },
+    LitFloat { value: f64 },
+    LitStr { value: str },
+    List { items: Vec<u32> },
+    /// Direct O(1) indexed access to a request field (`r.sub` -> index 0).
+    ReqField { index: u64 },
+    /// Direct O(1) indexed access to a policy field (`p.obj` -> index 1).
+    PolField { index: u64 },
+    /// Direct O(1) request field + nested ABAC attribute chain (`r.sub.Age` or `r.obj.meta.owner`).
+    ReqAttr { index: u64, path: Vec<str> },
+    /// Dynamic attribute access on an arbitrary subexpression (`expr.field`).
+    FieldAccess { target: u32, field: str },
+    /// Dynamic index access (`expr[idx]`).
+    IndexAccess { target: u32, index: u32 },
+    /// Unresolved identifier (raises an error if evaluated).
+    Ident { name: str },
+    Unary { op: UnaryOp, operand: u32 },
+    Binary { op: BinaryOp, left: u32, right: u32 },
+    BuiltinCall { kind: BuiltinKind, args: Vec<u32> },
+    /// RoleManager call (`g(...)`, `g2(...)`, `g3(...)`).
+    RoleCall { g_type: str, args: Vec<u32> },
+    /// User-registered custom function call.
+    CustomCall { name: str, args: Vec<u32> },
+}
+
+/// Pre-compiled matcher expression bound to a specific `(r_key, p_key)` schema.
+/// Compiled once per model load or matcher update — never re-parsed on `enforce`.
+pub struct CompiledMatcher {
+    pub source: str,
+    priv r_key: str,
+    priv p_key: str,
+    priv r_fields: Vec<str>,
+    priv p_fields: Vec<str>,
+    priv g_keys: Vec<str>,
+    priv nodes: Vec<ExprNode>,
+    priv root: u32,
+}
+
+// ============================================================================
+// Lexer
+// ============================================================================
+
+priv enum TokenKind {
+    Ident { text: str },
+    StrLit { text: str },
+    IntLit { value: i64 },
+    FloatLit { value: f64 },
+    TrueLit,
+    FalseLit,
+    NullLit,
+    InKw,
+    OrOr,
+    AndAnd,
+    EqEq,
+    NotEq,
+    LtEq,
+    GtEq,
+    Lt,
+    Gt,
+    Bang,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Dot,
+    Comma,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Eof,
+}
+
+priv struct Token {
+    priv kind: TokenKind,
+    priv pos: u64,
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn tokenize_matcher(src: str) -> Vec<Token> fails { CasbinError } {
+    let bytes: [u8] = src
+    let n: u64 = bytes.len
+    let tokens: Vec<Token> = Vec.new()
+    let i: u64 = 0u64
+
+    while i < n {
+        let b: u8 = bytes[i]
+        if is_ws(b) {
+            i += 1u64
+            continue
+        }
+        // Skip `#` comment to end of line.
+        if b == '#' {
+            while i < n && bytes[i] != '\n' { i += 1u64 }
+            continue
+        }
+        // String literal `"..."` or `'...'`.
+        if b == '"' || b == '\'' {
+            let quote: u8 = b
+            let start: u64 = i
+            i += 1u64
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let closed: bool = false
+            while i < n {
+                let c: u8 = bytes[i]
+                if c == quote {
+                    i += 1u64
+                    closed = true
+                    break
+                }
+                if c == '\\' {
+                    i += 1u64
+                    if i >= n {
+                        fail CasbinError.MatcherError { message: "unterminated escape in string at byte ${start}" }
+                    }
+                    let esc: u8 = bytes[i]
+                    if esc == 'n' { out.push_byte('\n') }
+                    else if esc == 'r' { out.push_byte('\r') }
+                    else if esc == 't' { out.push_byte('\t') }
+                    else if esc == '0' { out.push_byte(0u8) }
+                    else if esc == '\\' { out.push_byte('\\') }
+                    else if esc == '"' { out.push_byte('"') }
+                    else if esc == '\'' { out.push_byte('\'') }
+                    else {
+                        out.push_byte('\\')
+                        out.push_byte(esc)
+                    }
+                    i += 1u64
+                } else {
+                    out.push_byte(c)
+                    i += 1u64
+                }
+            }
+            if !closed {
+                fail CasbinError.MatcherError { message: "unterminated string literal at byte ${start}" }
+            }
+            let text: str = out.to_str() catch {
+                std.Malformed {} => fail CasbinError.MatcherError { message: "invalid utf-8 in string literal" }
+            }
+            tokens.push(Token { kind: TokenKind.StrLit { text: move text }, pos: start })
+            continue
+        }
+        // Numbers (int or float).
+        if is_digit(b) {
+            let start: u64 = i
+            let is_float: bool = false
+            while i < n && is_digit(bytes[i]) { i += 1u64 }
+            if i + 1u64 < n && bytes[i] == '.' && is_digit(bytes[i + 1u64]) {
+                is_float = true
+                i += 1u64
+                while i < n && is_digit(bytes[i]) { i += 1u64 }
+            }
+            if i < n && (bytes[i] == 'e' || bytes[i] == 'E') {
+                is_float = true
+                i += 1u64
+                if i < n && (bytes[i] == '+' || bytes[i] == '-') { i += 1u64 }
+                let exp_start: u64 = i
+                while i < n && is_digit(bytes[i]) { i += 1u64 }
+                if i == exp_start {
+                    fail CasbinError.MatcherError { message: "invalid float exponent at byte ${start}" }
+                }
+            }
+            let lexeme: view str = src[start..i]
+            if is_float {
+                let fval: f64 = try {
+                    std.num.parse_f64(lexeme)?
+                } catch {
+                    std.Malformed {} => fail CasbinError.MatcherError { message: "invalid float '${lexeme}'" },
+                }
+                tokens.push(Token { kind: TokenKind.FloatLit { value: fval }, pos: start })
+            } else {
+                let ival: i64 = try {
+                    std.num.parse_i64(lexeme)?
+                } catch {
+                    std.Malformed {} | std.Overflow {} => fail CasbinError.MatcherError { message: "invalid integer '${lexeme}'" },
+                }
+                tokens.push(Token { kind: TokenKind.IntLit { value: ival }, pos: start })
+            }
+            continue
+        }
+        // Identifiers & keywords.
+        if is_ident_start(b) {
+            let start: u64 = i
+            while i < n && is_ident_cont(bytes[i]) { i += 1u64 }
+            let word: view str = src[start..i]
+            let kind: TokenKind = if word == "true" {
+                TokenKind.TrueLit
+            } else if word == "false" {
+                TokenKind.FalseLit
+            } else if word == "null" {
+                TokenKind.NullLit
+            } else if word == "in" {
+                TokenKind.InKw
+            } else {
+                TokenKind.Ident { text: word.to_owned() }
+            }
+            tokens.push(Token { kind: move kind, pos: start })
+            continue
+        }
+        // Two-character operators.
+        if i + 1u64 < n {
+            let b2: u8 = bytes[i + 1u64]
+            if b == '|' && b2 == '|' {
+                tokens.push(Token { kind: TokenKind.OrOr, pos: i })
+                i += 2u64
+                continue
+            }
+            if b == '&' && b2 == '&' {
+                tokens.push(Token { kind: TokenKind.AndAnd, pos: i })
+                i += 2u64
+                continue
+            }
+            if b == '=' && b2 == '=' {
+                tokens.push(Token { kind: TokenKind.EqEq, pos: i })
+                i += 2u64
+                continue
+            }
+            if b == '!' && b2 == '=' {
+                tokens.push(Token { kind: TokenKind.NotEq, pos: i })
+                i += 2u64
+                continue
+            }
+            if b == '<' && b2 == '=' {
+                tokens.push(Token { kind: TokenKind.LtEq, pos: i })
+                i += 2u64
+                continue
+            }
+            if b == '>' && b2 == '=' {
+                tokens.push(Token { kind: TokenKind.GtEq, pos: i })
+                i += 2u64
+                continue
+            }
+        }
+        // Single-character punctuation & operators.
+        let pos: u64 = i
+        i += 1u64
+        if b == '<' { tokens.push(Token { kind: TokenKind.Lt, pos }) }
+        else if b == '>' { tokens.push(Token { kind: TokenKind.Gt, pos }) }
+        else if b == '!' { tokens.push(Token { kind: TokenKind.Bang, pos }) }
+        else if b == '+' { tokens.push(Token { kind: TokenKind.Plus, pos }) }
+        else if b == '-' { tokens.push(Token { kind: TokenKind.Minus, pos }) }
+        else if b == '*' { tokens.push(Token { kind: TokenKind.Star, pos }) }
+        else if b == '/' { tokens.push(Token { kind: TokenKind.Slash, pos }) }
+        else if b == '%' { tokens.push(Token { kind: TokenKind.Percent, pos }) }
+        else if b == '.' { tokens.push(Token { kind: TokenKind.Dot, pos }) }
+        else if b == ',' { tokens.push(Token { kind: TokenKind.Comma, pos }) }
+        else if b == '(' { tokens.push(Token { kind: TokenKind.LParen, pos }) }
+        else if b == ')' { tokens.push(Token { kind: TokenKind.RParen, pos }) }
+        else if b == '[' { tokens.push(Token { kind: TokenKind.LBracket, pos }) }
+        else if b == ']' { tokens.push(Token { kind: TokenKind.RBracket, pos }) }
+        else {
+            fail CasbinError.MatcherError { message: "unexpected character at byte ${pos}" }
+        }
+    }
+
+    tokens.push(Token { kind: TokenKind.Eof, pos: n })
+    tokens
+}
+
+// ============================================================================
+// Parser (Recursive Descent with Static Field & Function Resolution)
+// ============================================================================
+
+priv struct MatcherParser {
+    priv tokens: Vec<Token>,
+    priv pos: u64,
+    priv depth: u64,
+    priv r_key: str,
+    priv p_key: str,
+    priv r_fields: Vec<str>,
+    priv p_fields: Vec<str>,
+    priv g_keys: Vec<str>,
+    priv nodes: Vec<ExprNode>,
+}
+
+priv fn MatcherParser.push_node(mut p: MatcherParser, move node: ExprNode) -> u32 {
+    let id: u32 = p.nodes.len().to_u32()
+    p.nodes.push(move node)
+    id
+}
+
+priv fn MatcherParser.peek_kind(p: MatcherParser) -> view TokenKind {
+    p.tokens[p.pos].kind
+}
+
+priv fn MatcherParser.advance(mut p: MatcherParser) {
+    if p.pos + 1u64 < p.tokens.len() {
+        p.pos += 1u64
+    }
+}
+
+priv fn lookup_field_index(fields: Vec<str>, name: str) -> Option<u64> {
+    for i in 0u64..fields.len() {
+        if fields[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn lookup_prefixed_token(prefix: str, fields: Vec<str>, full: str) -> Option<u64> {
+    let plen: u64 = prefix.len()
+    if full.len() <= plen + 1u64 { return .None }
+    if !full.starts_with(prefix) || full.byte(plen) != '_' { return .None }
+    let suffix: view str = full[(plen + 1u64)..full.len()]
+    for i in 0u64..fields.len() {
+        if fields[i] == suffix { return .Some(i) }
+    }
+    .None
+}
+
+priv fn lookup_builtin(name: str) -> Option<BuiltinKind> {
+    if name == "keyMatch" { .Some(BuiltinKind.KeyMatch) }
+    else if name == "keyGet" { .Some(BuiltinKind.KeyGet) }
+    else if name == "keyMatch2" { .Some(BuiltinKind.KeyMatch2) }
+    else if name == "keyGet2" { .Some(BuiltinKind.KeyGet2) }
+    else if name == "keyMatch3" { .Some(BuiltinKind.KeyMatch3) }
+    else if name == "keyGet3" { .Some(BuiltinKind.KeyGet3) }
+    else if name == "keyMatch4" { .Some(BuiltinKind.KeyMatch4) }
+    else if name == "keyMatch5" { .Some(BuiltinKind.KeyMatch5) }
+    else if name == "regexMatch" { .Some(BuiltinKind.RegexMatch) }
+    else if name == "ipMatch" { .Some(BuiltinKind.IpMatch) }
+    else if name == "globMatch" { .Some(BuiltinKind.GlobMatch) }
+    else if name == "eval" { .Some(BuiltinKind.Eval) }
+    else { .None }
+}
+
+priv fn is_role_fn_name(g_keys: Vec<str>, name: str) -> bool {
+    for i in 0u64..g_keys.len() {
+        if g_keys[i] == name { return true }
+    }
+    // Also recognize standard `g`, `g2`, `g3`, ... even if compiled standalone.
+    if name.len() >= 1u64 && name.byte(0u64) == 'g' {
+        let all_digits: bool = for j in 1u64..name.len() {
+            if !is_digit(name.byte(j)) { break false }
+        } else {
+            true
+        }
+        if all_digits { return true }
+    }
+    false
+}
+
+priv fn MatcherParser.parse_expr(mut p: MatcherParser) -> u32 fails { CasbinError } {
+    if p.depth >= MAX_EXPR_DEPTH {
+        fail CasbinError.MatcherError { message: "expression nesting exceeds limit (${MAX_EXPR_DEPTH})" }
+    }
+    p.depth += 1u64
+    let res: u32 = p.parse_or()?
+    p.depth -= 1u64
+    res
+}
+
+priv fn MatcherParser.parse_or(mut p: MatcherParser) -> u32 fails { CasbinError } {
+    let left: u32 = p.parse_and()?
+    while p.peek_kind() is .OrOr {
+        p.advance()
+        let right: u32 = p.parse_and()?
+        left = p.push_node(ExprNode.Binary { op: BinaryOp.Or, left, right })
+    }
+    left
+}
+
+priv fn MatcherParser.parse_and(mut p: MatcherParser) -> u32 fails { CasbinError } {
+    let left: u32 = p.parse_equality()?
+    while p.peek_kind() is .AndAnd {
+        p.advance()
+        let right: u32 = p.parse_equality()?
+        left = p.push_node(ExprNode.Binary { op: BinaryOp.And, left, right })
+    }
+    left
+}
+
+priv fn MatcherParser.parse_equality(mut p: MatcherParser) -> u32 fails { CasbinError } {
+    let left: u32 = p.parse_comparison()?
+    while true {
+        if p.peek_kind() is .EqEq {
+            p.advance()
+            let right: u32 = p.parse_comparison()?
+            left = p.push_node(ExprNode.Binary { op: BinaryOp.Eq, left, right })
+        } else if p.peek_kind() is .NotEq {
+            p.advance()
+            let right: u32 = p.parse_comparison()?
+            left = p.push_node(ExprNode.Binary { op: BinaryOp.Neq, left, right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn MatcherParser.parse_comparison(mut p: MatcherParser) -> u32 fails { CasbinError } {
+    let left: u32 = p.parse_additive()?
+    while true {
+        if p.peek_kind() is .Lt {
+            p.advance()
+            let right: u32 = p.parse_additive()?
+            left = p.push_node(ExprNode.Binary { op: BinaryOp.Lt, left, right })
+        } else if p.peek_kind() is .LtEq {
+            p.advance()
+            let right: u32 = p.parse_additive()?
+            left = p.push_node(ExprNode.Binary { op: BinaryOp.Lte, left, right })
+        } else if p.peek_kind() is .Gt {
+            p.advance()
+            let right: u32 = p.parse_additive()?
+            left = p.push_node(ExprNode.Binary { op: BinaryOp.Gt, left, right })
+        } else if p.peek_kind() is .GtEq {
+            p.advance()
+            let right: u32 = p.parse_additive()?
+            left = p.push_node(ExprNode.Binary { op: BinaryOp.Gte, left, right })
+        } else if p.peek_kind() is .InKw {
+            p.advance()
+            // Support Casbin's `x in ("a", "b")` tuple-list syntax as well as `x in ["a", "b"]`.
+            let right: u32 = if p.peek_kind() is .LParen {
+                p.parse_in_paren_rhs()?
+            } else {
+                p.parse_additive()?
+            }
+            left = p.push_node(ExprNode.Binary { op: BinaryOp.In, left, right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+/// Parses the right-hand side of `in (...)`: supports empty `()`, 1-element `("a")`, and `(a, b, ...)`.
+priv fn MatcherParser.parse_in_paren_rhs(mut p: MatcherParser) -> u32 fails { CasbinError } {
+    p.advance() // consume '('
+    let items: Vec<u32> = Vec.new()
+    if p.peek_kind() is .RParen {
+        p.advance()
+        return p.push_node(ExprNode.List { items: move items })
+    }
+    let first: u32 = p.parse_expr()?
+    if p.peek_kind() is .Comma {
+        items.push(first)
+        while p.peek_kind() is .Comma {
+            p.advance()
+            if p.peek_kind() is .RParen { break }
+            items.push(p.parse_expr()?)
+        }
+        if !(p.peek_kind() is .RParen) {
+            fail CasbinError.MatcherError { message: "expected ')' after 'in (...)' list" }
+        }
+        p.advance()
+        return p.push_node(ExprNode.List { items: move items })
+    }
+    if !(p.peek_kind() is .RParen) {
+        fail CasbinError.MatcherError { message: "expected ')' after expression" }
+    }
+    p.advance()
+    // Single parenthesized expression after `in`: keep as-is so `x in (r.allowed_list)` works,
+    // while wrapping scalar literals as a 1-element list if it is a plain literal.
+    match p.nodes[first.to_u64()] {
+        .LitStr { .. } | .LitInt { .. } | .LitFloat { .. } | .LitBool { .. } => {
+            items.push(first)
+            p.push_node(ExprNode.List { items: move items })
+        },
+        _ => first,
+    }
+}
+
+priv fn MatcherParser.parse_additive(mut p: MatcherParser) -> u32 fails { CasbinError } {
+    let left: u32 = p.parse_multiplicative()?
+    while true {
+        if p.peek_kind() is .Plus {
+            p.advance()
+            let right: u32 = p.parse_multiplicative()?
+            left = p.push_node(ExprNode.Binary { op: BinaryOp.Add, left, right })
+        } else if p.peek_kind() is .Minus {
+            p.advance()
+            let right: u32 = p.parse_multiplicative()?
+            left = p.push_node(ExprNode.Binary { op: BinaryOp.Sub, left, right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn MatcherParser.parse_multiplicative(mut p: MatcherParser) -> u32 fails { CasbinError } {
+    let left: u32 = p.parse_unary()?
+    while true {
+        if p.peek_kind() is .Star {
+            p.advance()
+            let right: u32 = p.parse_unary()?
+            left = p.push_node(ExprNode.Binary { op: BinaryOp.Mul, left, right })
+        } else if p.peek_kind() is .Slash {
+            p.advance()
+            let right: u32 = p.parse_unary()?
+            left = p.push_node(ExprNode.Binary { op: BinaryOp.Div, left, right })
+        } else if p.peek_kind() is .Percent {
+            p.advance()
+            let right: u32 = p.parse_unary()?
+            left = p.push_node(ExprNode.Binary { op: BinaryOp.Mod, left, right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn MatcherParser.parse_unary(mut p: MatcherParser) -> u32 fails { CasbinError } {
+    if p.peek_kind() is .Bang {
+        p.advance()
+        let op: u32 = p.parse_unary()?
+        return p.push_node(ExprNode.Unary { op: UnaryOp.Not, operand: op })
+    }
+    if p.peek_kind() is .Minus {
+        p.advance()
+        let op: u32 = p.parse_unary()?
+        return p.push_node(ExprNode.Unary { op: UnaryOp.Neg, operand: op })
+    }
+    p.parse_postfix()?
+}
+
+priv fn MatcherParser.parse_arg_list(mut p: MatcherParser) -> Vec<u32> fails { CasbinError } {
+    p.advance() // consume '('
+    let args: Vec<u32> = Vec.new()
+    if p.peek_kind() is .RParen {
+        p.advance()
+        return args
+    }
+    args.push(p.parse_expr()?)
+    while p.peek_kind() is .Comma {
+        p.advance()
+        if p.peek_kind() is .RParen { break }
+        args.push(p.parse_expr()?)
+    }
+    if !(p.peek_kind() is .RParen) {
+        fail CasbinError.MatcherError { message: "expected ')' to close argument list" }
+    }
+    p.advance()
+    args
+}
+
+priv fn MatcherParser.parse_postfix(mut p: MatcherParser) -> u32 fails { CasbinError } {
+    let cur: u32 = p.parse_primary()?
+    while true {
+        if p.peek_kind() is .Dot {
+            p.advance()
+            let field_name: str = match p.peek_kind() {
+                .Ident { text } => text.clone(),
+                _ => fail CasbinError.MatcherError { message: "expected field identifier after '.'" },
+            }
+            p.advance()
+            // Fold `r.sub`, `p.obj`, `r.sub.Age`, `r.sub.a.b` statically into O(1) indexed nodes!
+            cur = p.fold_dot_access(cur, move field_name)?
+        } else if p.peek_kind() is .LBracket {
+            p.advance()
+            let idx_expr: u32 = p.parse_expr()?
+            if !(p.peek_kind() is .RBracket) {
+                fail CasbinError.MatcherError { message: "expected ']' after index expression" }
+            }
+            p.advance()
+            cur = p.push_node(ExprNode.IndexAccess { target: cur, index: idx_expr })
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+/// Folds `r.field`, `p.field`, and `r.field.attr1.attr2` into direct indexed AST nodes.
+priv fn MatcherParser.fold_dot_access(mut p: MatcherParser, target: u32, move field: str) -> u32 fails { CasbinError } {
+    let cur_node_kind: u8 = match p.nodes[target.to_u64()] {
+        .Ident { .. } => 1u8,
+        .ReqField { .. } => 2u8,
+        .ReqAttr { .. } => 3u8,
+        _ => 0u8,
+    }
+    if cur_node_kind == 1u8 {
+        let ident_name: str = match p.nodes[target.to_u64()] {
+            .Ident { name } => name.clone(),
+            _ => "",
+        }
+        if ident_name == p.r_key {
+            let Some(idx) = lookup_field_index(p.r_fields, field) else {
+                fail CasbinError.MatcherError { message: "unknown request field '${ident_name}.${field}'" }
+            }
+            return p.push_node(ExprNode.ReqField { index: idx })
+        }
+        if ident_name == p.p_key {
+            let Some(idx) = lookup_field_index(p.p_fields, field) else {
+                fail CasbinError.MatcherError { message: "unknown policy field '${ident_name}.${field}'" }
+            }
+            return p.push_node(ExprNode.PolField { index: idx })
+        }
+    } else if cur_node_kind == 2u8 {
+        let req_idx: u64 = match p.nodes[target.to_u64()] {
+            .ReqField { index } => index,
+            _ => 0u64,
+        }
+        let path: Vec<str> = Vec.new()
+        path.push(move field)
+        return p.push_node(ExprNode.ReqAttr { index: req_idx, path: move path })
+    } else if cur_node_kind == 3u8 {
+        let req_idx: u64 = 0u64
+        let path: Vec<str> = Vec.new()
+        match p.nodes[target.to_u64()] {
+            .ReqAttr { index, path: old_path } => {
+                req_idx = index
+                for i in 0u64..old_path.len() {
+                    path.push(old_path[i].clone())
+                }
+            },
+            _ => {},
+        }
+        path.push(move field)
+        return p.push_node(ExprNode.ReqAttr { index: req_idx, path: move path })
+    }
+    p.push_node(ExprNode.FieldAccess { target, field: move field })
+}
+
+priv fn MatcherParser.parse_primary(mut p: MatcherParser) -> u32 fails { CasbinError } {
+    let pos: u64 = p.tokens[p.pos].pos
+    match p.peek_kind() {
+        .NullLit => {
+            p.advance()
+            p.push_node(ExprNode.LitNull)
+        },
+        .TrueLit => {
+            p.advance()
+            p.push_node(ExprNode.LitBool { value: true })
+        },
+        .FalseLit => {
+            p.advance()
+            p.push_node(ExprNode.LitBool { value: false })
+        },
+        .IntLit { value } => {
+            let v: i64 = value
+            p.advance()
+            p.push_node(ExprNode.LitInt { value: v })
+        },
+        .FloatLit { value } => {
+            let v: f64 = value
+            p.advance()
+            p.push_node(ExprNode.LitFloat { value: v })
+        },
+        .StrLit { text } => {
+            let s: str = text.clone()
+            p.advance()
+            p.push_node(ExprNode.LitStr { value: move s })
+        },
+        .LParen => {
+            p.advance()
+            let inner: u32 = p.parse_expr()?
+            if !(p.peek_kind() is .RParen) {
+                fail CasbinError.MatcherError { message: "expected ')' matching '(' at byte ${pos}" }
+            }
+            p.advance()
+            inner
+        },
+        .LBracket => {
+            p.advance()
+            let items: Vec<u32> = Vec.new()
+            if !(p.peek_kind() is .RBracket) {
+                items.push(p.parse_expr()?)
+                while p.peek_kind() is .Comma {
+                    p.advance()
+                    if p.peek_kind() is .RBracket { break }
+                    items.push(p.parse_expr()?)
+                }
+            }
+            if !(p.peek_kind() is .RBracket) {
+                fail CasbinError.MatcherError { message: "expected ']' matching '[' at byte ${pos}" }
+            }
+            p.advance()
+            p.push_node(ExprNode.List { items: move items })
+        },
+        .Ident { text } => {
+            let name: str = text.clone()
+            p.advance()
+            // Function call `name(args...)`?
+            if p.peek_kind() is .LParen {
+                let args: Vec<u32> = p.parse_arg_list()?
+                if lookup_builtin(name) is .Some(kind) {
+                    return p.push_node(ExprNode.BuiltinCall { kind, args: move args })
+                }
+                if is_role_fn_name(p.g_keys, name) {
+                    return p.push_node(ExprNode.RoleCall { g_type: move name, args: move args })
+                }
+                return p.push_node(ExprNode.CustomCall { name: move name, args: move args })
+            }
+            // Also resolve pre-escaped Casbin identifiers like `r_sub`, `p_obj`.
+            if lookup_prefixed_token(p.r_key, p.r_fields, name) is .Some(idx) {
+                return p.push_node(ExprNode.ReqField { index: idx })
+            }
+            if lookup_prefixed_token(p.p_key, p.p_fields, name) is .Some(idx) {
+                return p.push_node(ExprNode.PolField { index: idx })
+            }
+            p.push_node(ExprNode.Ident { name: move name })
+        },
+        _ => fail CasbinError.MatcherError { message: "unexpected token at byte ${pos}" },
+    }
+}
+
+/// Compiles a matcher expression string once against `(r_ast, p_ast)` and role definitions `g_keys`.
+pub fn compile_matcher(
+    source: str,
+    r_ast: Assertion,
+    p_ast: Assertion,
+    g_keys: [str],
+) -> CompiledMatcher fails { CasbinError } {
+    let g_vec: Vec<str> = Vec.with_capacity(g_keys.len)
+    for i in 0u64..g_keys.len {
+        g_vec.push(g_keys[i].clone())
+    }
+    compile_matcher_raw(
+        source,
+        r_ast.key,
+        p_ast.key,
+        r_ast.field_names,
+        p_ast.field_names,
+        move g_vec,
+    )?
+}
+
+priv fn compile_matcher_raw(
+    source: str,
+    r_key: str,
+    p_key: str,
+    r_fields: Vec<str>,
+    p_fields: Vec<str>,
+    move g_keys: Vec<str>,
+) -> CompiledMatcher fails { CasbinError } {
+    let tokens: Vec<Token> = tokenize_matcher(source)?
+    let parser: MatcherParser = MatcherParser {
+        tokens: move tokens,
+        pos: 0u64,
+        depth: 0u64,
+        r_key: r_key.clone(),
+        p_key: p_key.clone(),
+        r_fields: r_fields.clone(),
+        p_fields: p_fields.clone(),
+        g_keys: g_keys.clone(),
+        nodes: Vec.new(),
+    }
+    let root: u32 = parser.parse_expr()?
+    if !(parser.peek_kind() is .Eof) {
+        let pos: u64 = parser.tokens[parser.pos].pos
+        fail CasbinError.MatcherError { message: "unexpected trailing token at byte ${pos}" }
+    }
+    CompiledMatcher {
+        source: source.clone(),
+        r_key: r_key.clone(),
+        p_key: p_key.clone(),
+        r_fields: r_fields.clone(),
+        p_fields: p_fields.clone(),
+        g_keys: move g_keys,
+        nodes: move parser.nodes,
+        root,
+    }
+}
+
+// ============================================================================
+// Borrow-First Evaluator
+// ============================================================================
+
+/// Read-only view of request arguments: either string slices (zero-copy fast path) or `Value` slices.
+@derive(Copy)
+priv enum ReqView {
+    Strs { items: [str] },
+    Vals { items: [Value] },
+}
+
+/// Evaluates a node as a borrowed `view str` without allocating when possible
+/// (fast path for `ReqField`, `PolField`, `LitStr`, and string `ReqAttr`).
+priv fn try_eval_str_view(
+    m: CompiledMatcher,
+    node_id: u32,
+    req: ReqView,
+    pol: [str],
+    has_pol: bool,
+) -> Option<view str> {
+    match m.nodes[node_id.to_u64()] {
+        .LitStr { value } => .Some(value),
+        .PolField { index } => {
+            if has_pol && index < pol.len { .Some(pol[index]) } else { .None }
+        },
+        .ReqField { index } => {
+            match req {
+                .Strs { items } => if index < items.len { .Some(items[index]) } else { .None },
+                .Vals { items } => {
+                    if index < items.len { Value.as_str_view(items[index]) } else { .None }
+                },
+            }
+        },
+        .ReqAttr { index, path } => {
+            match req {
+                .Strs { .. } => .None,
+                .Vals { items } => {
+                    if index >= items.len { return .None }
+                    let cur: view Value = items[index]
+                    for i in 0u64..path.len() {
+                        let Some(next) = Value.get_field_view(cur, path[i]) else { return .None }
+                        cur = next
+                    }
+                    Value.as_str_view(cur)
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Evaluates a node to a `bool` using short-circuiting and zero-copy fast paths for `==`, `!=`, `g(...)`, and built-ins.
+priv fn eval_bool_node(
+    m: CompiledMatcher,
+    node_id: u32,
+    req: ReqView,
+    pol: [str],
+    has_pol: bool,
+    rms: std.SecureMap<str, RoleManager>,
+    custom_fns: std.SecureMap<str, CustomFn>,
+    eval_depth: u64,
+) -> bool fails { CasbinError } {
+    match m.nodes[node_id.to_u64()] {
+        .LitBool { value } => value,
+        .Unary { op: .Not, operand } => {
+            !eval_bool_node(m, operand, req, pol, has_pol, rms, custom_fns, eval_depth)?
+        },
+        .Binary { op: .And, left, right } => {
+            if !eval_bool_node(m, left, req, pol, has_pol, rms, custom_fns, eval_depth)? {
+                return false
+            }
+            eval_bool_node(m, right, req, pol, has_pol, rms, custom_fns, eval_depth)?
+        },
+        .Binary { op: .Or, left, right } => {
+            if eval_bool_node(m, left, req, pol, has_pol, rms, custom_fns, eval_depth)? {
+                return true
+            }
+            eval_bool_node(m, right, req, pol, has_pol, rms, custom_fns, eval_depth)?
+        },
+        .Binary { op: .Eq, left, right } => {
+            // Zero-allocation fast path when both sides borrow strings directly!
+            if try_eval_str_view(m, left, req, pol, has_pol) is .Some(ls) {
+                if try_eval_str_view(m, right, req, pol, has_pol) is .Some(rs) {
+                    return ls == rs
+                }
+            }
+            let lv: Value = eval_value_node(m, left, req, pol, has_pol, rms, custom_fns, eval_depth)?
+            let rv: Value = eval_value_node(m, right, req, pol, has_pol, rms, custom_fns, eval_depth)?
+            value_eq(lv, rv)
+        },
+        .Binary { op: .Neq, left, right } => {
+            if try_eval_str_view(m, left, req, pol, has_pol) is .Some(ls) {
+                if try_eval_str_view(m, right, req, pol, has_pol) is .Some(rs) {
+                    return ls != rs
+                }
+            }
+            let lv: Value = eval_value_node(m, left, req, pol, has_pol, rms, custom_fns, eval_depth)?
+            let rv: Value = eval_value_node(m, right, req, pol, has_pol, rms, custom_fns, eval_depth)?
+            !value_eq(lv, rv)
+        },
+        .RoleCall { g_type, args } => {
+            eval_role_call(m, g_type, args, req, pol, has_pol, rms, custom_fns, eval_depth)?
+        },
+        .BuiltinCall { kind, args } => {
+            match eval_builtin_bool_fast(m, kind, args, req, pol, has_pol, rms, custom_fns, eval_depth)? {
+                .Some(b) => b,
+                .None => {
+                    let v: Value = eval_builtin(m, kind, args, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    match v {
+                        .Bool { value } => value,
+                        _ => fail CasbinError.MatcherError { message: "expected boolean result from built-in function" },
+                    }
+                },
+            }
+        },
+        _ => {
+            let v: Value = eval_value_node(m, node_id, req, pol, has_pol, rms, custom_fns, eval_depth)?
+            match v {
+                .Bool { value } => value,
+                _ => fail CasbinError.MatcherError { message: "matcher expression did not evaluate to bool" },
+            }
+        },
+    }
+}
+
+/// Evaluates an argument as an owned `str` (or borrowed view when possible) for built-ins and `g(...)`.
+priv fn eval_arg_as_str(
+    m: CompiledMatcher,
+    node_id: u32,
+    req: ReqView,
+    pol: [str],
+    has_pol: bool,
+    rms: std.SecureMap<str, RoleManager>,
+    custom_fns: std.SecureMap<str, CustomFn>,
+    eval_depth: u64,
+) -> Option<str> fails { CasbinError } {
+    if try_eval_str_view(m, node_id, req, pol, has_pol) is .Some(sv) {
+        return .Some(sv.to_owned())
+    }
+    let v: Value = eval_value_node(m, node_id, req, pol, has_pol, rms, custom_fns, eval_depth)?
+    match v {
+        .Null => .None,
+        _ => .Some(Value.to_text(v)),
+    }
+}
+
+/// Evaluates `g(sub, role)` or `g(sub, role, domain)` directly against the `RoleManager`.
+priv fn eval_role_call(
+    m: CompiledMatcher,
+    g_type: str,
+    args: Vec<u32>,
+    req: ReqView,
+    pol: [str],
+    has_pol: bool,
+    rms: std.SecureMap<str, RoleManager>,
+    custom_fns: std.SecureMap<str, CustomFn>,
+    eval_depth: u64,
+) -> bool fails { CasbinError } {
+    let argc: u64 = args.len()
+    if argc != 2u64 && argc != 3u64 {
+        fail CasbinError.MatcherError { message: "role function '${g_type}' expects 2 or 3 arguments, got ${argc}" }
+    }
+    let Some(rm) = rms.get_view_str(g_type) else {
+        // Fallback when no RoleManager is registered for `g_type`: simple equality.
+        let Some(a0) = eval_arg_as_str(m, args[0u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else { return false }
+        let Some(a1) = eval_arg_as_str(m, args[1u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else { return false }
+        return a0 == a1
+    }
+
+    // Zero-allocation fast path when all arguments are direct string views!
+    if argc == 2u64 {
+        if try_eval_str_view(m, args[0u64], req, pol, has_pol) is .Some(s0) {
+            if try_eval_str_view(m, args[1u64], req, pol, has_pol) is .Some(s1) {
+                return rm.has_link_view(s0, s1, "")
+            }
+        }
+        let Some(a0) = eval_arg_as_str(m, args[0u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else { return false }
+        let Some(a1) = eval_arg_as_str(m, args[1u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else { return false }
+        return rm.has_link_view(a0, a1, "")
+    }
+
+    if try_eval_str_view(m, args[0u64], req, pol, has_pol) is .Some(s0) {
+        if try_eval_str_view(m, args[1u64], req, pol, has_pol) is .Some(s1) {
+            if try_eval_str_view(m, args[2u64], req, pol, has_pol) is .Some(s2) {
+                return rm.has_link_view(s0, s1, s2)
+            }
+        }
+    }
+    let Some(a0) = eval_arg_as_str(m, args[0u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else { return false }
+    let Some(a1) = eval_arg_as_str(m, args[1u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else { return false }
+    let Some(a2) = eval_arg_as_str(m, args[2u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else { return false }
+    rm.has_link_view(a0, a1, a2)
+}
+
+/// Zero-allocation fast path for boolean 2-argument built-ins (`keyMatch*`, `regexMatch`, `ipMatch`, `globMatch`).
+priv fn eval_builtin_bool_fast(
+    m: CompiledMatcher,
+    kind: BuiltinKind,
+    args: Vec<u32>,
+    req: ReqView,
+    pol: [str],
+    has_pol: bool,
+    rms: std.SecureMap<str, RoleManager>,
+    custom_fns: std.SecureMap<str, CustomFn>,
+    eval_depth: u64,
+) -> Option<bool> fails { CasbinError } {
+    if kind is .KeyGet | .KeyGet2 | .KeyGet3 | .Eval {
+        return .None
+    }
+    if args.len() != 2u64 {
+        fail CasbinError.MatcherError { message: "built-in function expects 2 arguments, got ${args.len()}" }
+    }
+    // Borrow both arguments directly when possible.
+    if try_eval_str_view(m, args[0u64], req, pol, has_pol) is .Some(s1) {
+        if try_eval_str_view(m, args[1u64], req, pol, has_pol) is .Some(s2) {
+            return .Some(run_builtin_bool(kind, s1, s2)?)
+        }
+    }
+    let Some(a1) = eval_arg_as_str(m, args[0u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else { return .Some(false) }
+    let Some(a2) = eval_arg_as_str(m, args[1u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else { return .Some(false) }
+    .Some(run_builtin_bool(kind, a1, a2)?)
+}
+
+priv fn run_builtin_bool(kind: BuiltinKind, s1: str, s2: str) -> bool fails { CasbinError } {
+    match kind {
+        .KeyMatch => key_match(s1, s2),
+        .KeyMatch2 => try_key_match2(s1, s2)?,
+        .KeyMatch3 => try_key_match3(s1, s2)?,
+        .KeyMatch4 => try_key_match4(s1, s2)?,
+        .KeyMatch5 => try_key_match5(s1, s2)?,
+        .RegexMatch => try_regex_match(s1, s2)?,
+        .IpMatch => try_ip_match(s1, s2)?,
+        .GlobMatch => try_glob_match(s1, s2)?,
+        _ => false,
+    }
+}
+
+/// Evaluates any Casbin built-in function to a `Value`.
+priv fn eval_builtin(
+    m: CompiledMatcher,
+    kind: BuiltinKind,
+    args: Vec<u32>,
+    req: ReqView,
+    pol: [str],
+    has_pol: bool,
+    rms: std.SecureMap<str, RoleManager>,
+    custom_fns: std.SecureMap<str, CustomFn>,
+    eval_depth: u64,
+) -> Value fails { CasbinError } {
+    if eval_builtin_bool_fast(m, kind, args, req, pol, has_pol, rms, custom_fns, eval_depth)? is .Some(b) {
+        return Value.Bool { value: b }
+    }
+    match kind {
+        .KeyGet => {
+            if args.len() != 2u64 {
+                fail CasbinError.MatcherError { message: "keyGet expects 2 arguments, got ${args.len()}" }
+            }
+            let Some(a1) = eval_arg_as_str(m, args[0u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else {
+                return Value.Str { value: "" }
+            }
+            let Some(a2) = eval_arg_as_str(m, args[1u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else {
+                return Value.Str { value: "" }
+            }
+            Value.Str { value: key_get(a1, a2) }
+        },
+        .KeyGet2 => {
+            if args.len() != 3u64 {
+                fail CasbinError.MatcherError { message: "keyGet2 expects 3 arguments, got ${args.len()}" }
+            }
+            let Some(a1) = eval_arg_as_str(m, args[0u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else {
+                return Value.Str { value: "" }
+            }
+            let Some(a2) = eval_arg_as_str(m, args[1u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else {
+                return Value.Str { value: "" }
+            }
+            let Some(a3) = eval_arg_as_str(m, args[2u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else {
+                return Value.Str { value: "" }
+            }
+            Value.Str { value: try_key_get2(a1, a2, a3)? }
+        },
+        .KeyGet3 => {
+            if args.len() != 3u64 {
+                fail CasbinError.MatcherError { message: "keyGet3 expects 3 arguments, got ${args.len()}" }
+            }
+            let Some(a1) = eval_arg_as_str(m, args[0u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else {
+                return Value.Str { value: "" }
+            }
+            let Some(a2) = eval_arg_as_str(m, args[1u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else {
+                return Value.Str { value: "" }
+            }
+            let Some(a3) = eval_arg_as_str(m, args[2u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else {
+                return Value.Str { value: "" }
+            }
+            Value.Str { value: try_key_get3(a1, a2, a3)? }
+        },
+        .Eval => {
+            if args.len() != 1u64 {
+                fail CasbinError.MatcherError { message: "eval expects 1 argument, got ${args.len()}" }
+            }
+            if eval_depth >= MAX_EVAL_DEPTH {
+                fail CasbinError.MatcherError { message: "eval recursion depth exceeds limit (${MAX_EVAL_DEPTH})" }
+            }
+            let Some(sub_expr) = eval_arg_as_str(m, args[0u64], req, pol, has_pol, rms, custom_fns, eval_depth)? else {
+                return Value.Bool { value: false }
+            }
+            if trim_view(sub_expr).is_empty() {
+                return Value.Bool { value: false }
+            }
+            let sub_compiled: CompiledMatcher = compile_matcher_raw(
+                sub_expr,
+                m.r_key,
+                m.p_key,
+                m.r_fields,
+                m.p_fields,
+                m.g_keys.clone(),
+            )?
+            eval_value_node(sub_compiled, sub_compiled.root, req, pol, has_pol, rms, custom_fns, eval_depth + 1u64)?
+        },
+        _ => Value.Bool { value: false },
+    }
+}
+
+/// Evaluates any AST node to a `Value`.
+priv fn eval_value_node(
+    m: CompiledMatcher,
+    node_id: u32,
+    req: ReqView,
+    pol: [str],
+    has_pol: bool,
+    rms: std.SecureMap<str, RoleManager>,
+    custom_fns: std.SecureMap<str, CustomFn>,
+    eval_depth: u64,
+) -> Value fails { CasbinError } {
+    match m.nodes[node_id.to_u64()] {
+        .LitNull => Value.Null,
+        .LitBool { value } => Value.Bool { value },
+        .LitInt { value } => Value.Int { value },
+        .LitFloat { value } => Value.Float { value },
+        .LitStr { value } => Value.Str { value: value.clone() },
+        .List { items } => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                out.push(eval_value_node(m, items[i], req, pol, has_pol, rms, custom_fns, eval_depth)?)
+            }
+            Value.List { items: move out }
+        },
+        .ReqField { index } => {
+            match req {
+                .Strs { items } => {
+                    if index < items.len { Value.Str { value: items[index].clone() } } else { Value.Null }
+                },
+                .Vals { items } => {
+                    if index < items.len { items[index].clone() } else { Value.Null }
+                },
+            }
+        },
+        .PolField { index } => {
+            if has_pol && index < pol.len {
+                Value.Str { value: pol[index].clone() }
+            } else {
+                Value.Null
+            }
+        },
+        .ReqAttr { index, path } => {
+            match req {
+                .Strs { .. } => Value.Null,
+                .Vals { items } => {
+                    if index >= items.len { return Value.Null }
+                    let cur: view Value = items[index]
+                    for i in 0u64..path.len() {
+                        let Some(next) = Value.get_field_view(cur, path[i]) else { return Value.Null }
+                        cur = next
+                    }
+                    cur.to_owned()
+                },
+            }
+        },
+        .FieldAccess { target, field } => {
+            let tv: Value = eval_value_node(m, target, req, pol, has_pol, rms, custom_fns, eval_depth)?
+            match Value.get_field_view(tv, field) {
+                .Some(fv) => fv.to_owned(),
+                .None => Value.Null,
+            }
+        },
+        .IndexAccess { target, index } => {
+            let tv: Value = eval_value_node(m, target, req, pol, has_pol, rms, custom_fns, eval_depth)?
+            let iv: Value = eval_value_node(m, index, req, pol, has_pol, rms, custom_fns, eval_depth)?
+            match (tv, iv) {
+                (.List { items }, .Int { value: idx }) => {
+                    if idx >= 0 && idx.to_u64() < items.len() {
+                        items[idx.to_u64()].clone()
+                    } else {
+                        Value.Null
+                    }
+                },
+                (.Object { .. }, .Str { value: key }) => {
+                    match Value.get_field_view(tv, key) {
+                        .Some(fv) => fv.to_owned(),
+                        .None => Value.Null,
+                    }
+                },
+                _ => Value.Null,
+            }
+        },
+        .Ident { name } => {
+            fail CasbinError.MatcherError { message: "undefined identifier '${name}' in matcher" }
+        },
+        .Unary { op, operand } => {
+            match op {
+                .Not => {
+                    let b: bool = eval_bool_node(m, operand, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    Value.Bool { value: !b }
+                },
+                .Neg => {
+                    let v: Value = eval_value_node(m, operand, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    match v {
+                        .Int { value } => Value.Int { value: 0 - value },
+                        .Float { value } => Value.Float { value: 0.0 - value },
+                        _ => fail CasbinError.MatcherError { message: "unary '-' requires numeric operand" },
+                    }
+                },
+            }
+        },
+        .Binary { op, left, right } => {
+            match op {
+                .And => {
+                    let b: bool = eval_bool_node(m, node_id, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    Value.Bool { value: b }
+                },
+                .Or => {
+                    let b: bool = eval_bool_node(m, node_id, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    Value.Bool { value: b }
+                },
+                .Eq => {
+                    let b: bool = eval_bool_node(m, node_id, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    Value.Bool { value: b }
+                },
+                .Neq => {
+                    let b: bool = eval_bool_node(m, node_id, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    Value.Bool { value: b }
+                },
+                .Lt | .Lte | .Gt | .Gte => {
+                    let lv: Value = eval_value_node(m, left, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    let rv: Value = eval_value_node(m, right, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    let Some(ord) = value_cmp(lv, rv) else { return Value.Bool { value: false } }
+                    let res: bool = match op {
+                        .Lt => ord is .Less,
+                        .Lte => ord is .Less | .Equal,
+                        .Gt => ord is .Greater,
+                        .Gte => ord is .Greater | .Equal,
+                        _ => false,
+                    }
+                    Value.Bool { value: res }
+                },
+                .In => {
+                    let lv: Value = eval_value_node(m, left, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    let rv: Value = eval_value_node(m, right, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    let found: bool = match rv {
+                        .List { items } => {
+                            for i in 0u64..items.len() {
+                                if value_eq(lv, items[i]) { break true }
+                            } else {
+                                false
+                            }
+                        },
+                        .Object { .. } => {
+                            match Value.as_str_view(lv) {
+                                .Some(k) => Value.get_field_view(rv, k).is_some(),
+                                .None => false,
+                            }
+                        },
+                        .Str { value: hay } => {
+                            match Value.as_str_view(lv) {
+                                .Some(needle) => hay.contains(needle),
+                                .None => false,
+                            }
+                        },
+                        _ => false,
+                    }
+                    Value.Bool { value: found }
+                },
+                .Add => {
+                    let lv: Value = eval_value_node(m, left, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    let rv: Value = eval_value_node(m, right, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    eval_add(lv, rv)?
+                },
+                .Sub => {
+                    let lv: Value = eval_value_node(m, left, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    let rv: Value = eval_value_node(m, right, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    eval_sub(lv, rv)?
+                },
+                .Mul => {
+                    let lv: Value = eval_value_node(m, left, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    let rv: Value = eval_value_node(m, right, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    eval_mul(lv, rv)?
+                },
+                .Div => {
+                    let lv: Value = eval_value_node(m, left, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    let rv: Value = eval_value_node(m, right, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    eval_div(lv, rv)?
+                },
+                .Mod => {
+                    let lv: Value = eval_value_node(m, left, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    let rv: Value = eval_value_node(m, right, req, pol, has_pol, rms, custom_fns, eval_depth)?
+                    eval_mod(lv, rv)?
+                },
+            }
+        },
+        .BuiltinCall { kind, args } => {
+            eval_builtin(m, kind, args, req, pol, has_pol, rms, custom_fns, eval_depth)?
+        },
+        .RoleCall { g_type, args } => {
+            let b: bool = eval_role_call(m, g_type, args, req, pol, has_pol, rms, custom_fns, eval_depth)?
+            Value.Bool { value: b }
+        },
+        .CustomCall { name, args } => {
+            let Some(cfn) = custom_fns.get_cloned_str(name) else {
+                fail CasbinError.MatcherError { message: "unknown function '${name}'" }
+            }
+            let eval_args: Vec<Value> = Vec.with_capacity(args.len())
+            for i in 0u64..args.len() {
+                eval_args.push(eval_value_node(m, args[i], req, pol, has_pol, rms, custom_fns, eval_depth)?)
+            }
+            match cfn {
+                .Pure { func } => func(eval_args.view_of()).clone(),
+                .Fallible { func } => {
+                    let res: Result<Value, CasbinError> = func(eval_args.view_of())
+                    match res {
+                        .Ok(v) => v.clone(),
+                        .Err(e) => fail e.clone(),
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn eval_add(lv: Value, rv: Value) -> Value fails { CasbinError } {
+    match (lv, rv) {
+        (.Int { value: a }, .Int { value: b }) => Value.Int { value: a + b },
+        (.Float { value: a }, .Float { value: b }) => Value.Float { value: a + b },
+        (.Int { value: a }, .Float { value: b }) => Value.Float { value: a.to_f64() + b },
+        (.Float { value: a }, .Int { value: b }) => Value.Float { value: a + b.to_f64() },
+        (.Str { value: a }, .Str { value: b }) => {
+            let out: str = a.clone()
+            out.push(b)
+            Value.Str { value: move out }
+        },
+        _ => fail CasbinError.MatcherError { message: "'+' requires numeric or string operands" },
+    }
+}
+
+priv fn eval_sub(lv: Value, rv: Value) -> Value fails { CasbinError } {
+    match (lv, rv) {
+        (.Int { value: a }, .Int { value: b }) => Value.Int { value: a - b },
+        (.Float { value: a }, .Float { value: b }) => Value.Float { value: a - b },
+        (.Int { value: a }, .Float { value: b }) => Value.Float { value: a.to_f64() - b },
+        (.Float { value: a }, .Int { value: b }) => Value.Float { value: a - b.to_f64() },
+        _ => fail CasbinError.MatcherError { message: "'-' requires numeric operands" },
+    }
+}
+
+priv fn eval_mul(lv: Value, rv: Value) -> Value fails { CasbinError } {
+    match (lv, rv) {
+        (.Int { value: a }, .Int { value: b }) => Value.Int { value: a * b },
+        (.Float { value: a }, .Float { value: b }) => Value.Float { value: a * b },
+        (.Int { value: a }, .Float { value: b }) => Value.Float { value: a.to_f64() * b },
+        (.Float { value: a }, .Int { value: b }) => Value.Float { value: a * b.to_f64() },
+        _ => fail CasbinError.MatcherError { message: "'*' requires numeric operands" },
+    }
+}
+
+priv fn eval_div(lv: Value, rv: Value) -> Value fails { CasbinError } {
+    match (lv, rv) {
+        (.Int { value: a }, .Int { value: b }) => {
+            if b == 0 { fail CasbinError.MatcherError { message: "division by zero" } }
+            Value.Int { value: a / b }
+        },
+        (.Float { value: a }, .Float { value: b }) => {
+            if b == 0.0 { fail CasbinError.MatcherError { message: "division by zero" } }
+            Value.Float { value: a / b }
+        },
+        (.Int { value: a }, .Float { value: b }) => {
+            if b == 0.0 { fail CasbinError.MatcherError { message: "division by zero" } }
+            Value.Float { value: a.to_f64() / b }
+        },
+        (.Float { value: a }, .Int { value: b }) => {
+            if b == 0 { fail CasbinError.MatcherError { message: "division by zero" } }
+            Value.Float { value: a / b.to_f64() }
+        },
+        _ => fail CasbinError.MatcherError { message: "'/' requires numeric operands" },
+    }
+}
+
+priv fn eval_mod(lv: Value, rv: Value) -> Value fails { CasbinError } {
+    match (lv, rv) {
+        (.Int { value: a }, .Int { value: b }) => {
+            if b == 0 { fail CasbinError.MatcherError { message: "modulo by zero" } }
+            Value.Int { value: a % b }
+        },
+        _ => fail CasbinError.MatcherError { message: "'%' requires integer operands" },
+    }
+}
+
+/// Evaluates a pre-compiled matcher against string request arguments and one borrowed policy row.
+priv fn eval_compiled_strs(
+    m: CompiledMatcher,
+    req: [str],
+    pol: [str],
+    has_pol: bool,
+    rms: std.SecureMap<str, RoleManager>,
+    custom_fns: std.SecureMap<str, CustomFn>,
+) -> bool fails { CasbinError } {
+    eval_bool_node(m, m.root, ReqView.Strs { items: req }, pol, has_pol, rms, custom_fns, 0u64)?
+}
+
+/// Evaluates a pre-compiled matcher against `Value` request arguments (ABAC) and one borrowed policy row.
+priv fn eval_compiled_values(
+    m: CompiledMatcher,
+    req: [Value],
+    pol: [str],
+    has_pol: bool,
+    rms: std.SecureMap<str, RoleManager>,
+    custom_fns: std.SecureMap<str, CustomFn>,
+) -> bool fails { CasbinError } {
+    eval_bool_node(m, m.root, ReqView.Vals { items: req }, pol, has_pol, rms, custom_fns, 0u64)?
+}

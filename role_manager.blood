@@ -1,0 +1,760 @@
+/// High-speed RBAC RoleManager with `u32`-interned role IDs, multi-tenant domains,
+/// transitive BFS with depth cap & cycle protection, role/domain pattern matching,
+/// and iterative cycle detection.
+namespace casbin
+
+/// Internal sentinel domain name used when no explicit domain is supplied.
+priv const DEFAULT_DOMAIN: str = "__CASBIN_DEFAULT_DOMAIN__"
+
+/// Explicit link tuple stored for rebuild, deletion justification, and cycle detection.
+priv struct ExplicitLink {
+    priv domain: str,
+    priv name1: str,
+    priv name2: str,
+}
+
+/// Directed role graph for a single domain, indexed by dense `u32` IDs so BFS
+/// traverses integer adjacency lists with zero string clones.
+priv struct DomainGraph {
+    priv names: Vec<str>,
+    priv name_to_id: std.SecureMap<str, u32>,
+    priv out_links: Vec<Vec<u32>>,
+    priv in_links: Vec<Vec<u32>>,
+    priv out_matches: Vec<Vec<u32>>,
+    priv in_matches: Vec<Vec<u32>>,
+}
+
+priv fn DomainGraph.new() -> DomainGraph {
+    DomainGraph {
+        names: Vec.new(),
+        name_to_id: std.SecureMap.with_key(casbin_sip_key()),
+        out_links: Vec.new(),
+        in_links: Vec.new(),
+        out_matches: Vec.new(),
+        in_matches: Vec.new(),
+    }
+}
+
+/// Checks if `vec` already contains `target`.
+priv fn vec_u32_contains(v: Vec<u32>, target: u32) -> bool {
+    let n: u64 = v.len()
+    for i in 0u64..n {
+        if v[i] == target { return true }
+    }
+    false
+}
+
+/// Removes the first occurrence of `target` from `v`, returning `true` if removed.
+priv fn vec_u32_remove(mut v: Vec<u32>, target: u32) -> bool {
+    let n: u64 = v.len()
+    for i in 0u64..n {
+        if v[i] == target {
+            let last: u64 = n - 1u64
+            if i != last {
+                v[i] = v[last]
+            }
+            let _ = v.pop() ?? 0u32
+            return true
+        }
+    }
+    false
+}
+
+/// Interns `name` into `g` and wires any `Match` edges if `role_fn` is set.
+priv fn DomainGraph.intern(mut g: DomainGraph, name: str, role_fn: Option<fn(str, str) -> bool>) -> u32 {
+    if g.name_to_id.get_view_str(name) is .Some(existing) {
+        return existing
+    }
+    let new_id: u32 = g.names.len().to_u32()
+    g.names.push(name.clone())
+    g.name_to_id.insert(name.clone(), new_id)
+    g.out_links.push(Vec.new())
+    g.in_links.push(Vec.new())
+    g.out_matches.push(Vec.new())
+    g.in_matches.push(Vec.new())
+
+    if role_fn is .Some(f) {
+        let count: u64 = new_id.to_u64()
+        for existing_u64 in 0u64..count {
+            let existing_id: u32 = existing_u64.to_u32()
+            // Direction matches `casbin-rs::link_if_matches(not_pattern, maybe_pattern)`:
+            // add Match edge `pattern_id -> concrete_id` when `f(concrete, pattern)` is true.
+            if f(g.names[existing_u64], name) {
+                g.add_match_edge(new_id, existing_id)
+            }
+            if f(name, g.names[existing_u64]) {
+                g.add_match_edge(existing_id, new_id)
+            }
+        }
+    }
+    new_id
+}
+
+/// Adds a directed `Link` edge `src -> dst` if not already present.
+priv fn DomainGraph.add_link_edge(mut g: DomainGraph, src: u32, dst: u32) -> bool {
+    let s: u64 = src.to_u64()
+    let d: u64 = dst.to_u64()
+    if vec_u32_contains(g.out_links[s], dst) {
+        return false
+    }
+    g.out_links[s].push(dst)
+    g.in_links[d].push(src)
+    true
+}
+
+/// Removes a directed `Link` edge `src -> dst`, returning `true` if removed.
+priv fn DomainGraph.remove_link_edge(mut g: DomainGraph, src: u32, dst: u32) -> bool {
+    let s: u64 = src.to_u64()
+    let d: u64 = dst.to_u64()
+    let removed: bool = vec_u32_remove(mut g.out_links[s], dst)
+    if removed {
+        let _ = vec_u32_remove(mut g.in_links[d], src)
+    }
+    removed
+}
+
+/// Adds a directed `Match` edge `src -> dst` if not already present.
+priv fn DomainGraph.add_match_edge(mut g: DomainGraph, src: u32, dst: u32) {
+    let s: u64 = src.to_u64()
+    let d: u64 = dst.to_u64()
+    if !vec_u32_contains(g.out_matches[s], dst) {
+        g.out_matches[s].push(dst)
+        g.in_matches[d].push(src)
+    }
+}
+
+/// Collects direct BFS neighbors of `node` in `g`, respecting pattern `Match` edges.
+priv fn push_bfs_neighbors(g: DomainGraph, node: u32, with_matches: bool, mut out: Vec<u32>) {
+    let u: u64 = node.to_u64()
+    // 1. Direct outgoing Link edges of `node`.
+    let links: [u32] = g.out_links[u].view_of()
+    for i in 0u64..links.len {
+        out.push(links[i])
+    }
+    if !with_matches { return }
+
+    // 2. For every `x` reached via Link from `node`, any `y` reached via Match from `x`.
+    for i in 0u64..links.len {
+        let x: u64 = links[i].to_u64()
+        let ms: [u32] = g.out_matches[x].view_of()
+        for j in 0u64..ms.len {
+            out.push(ms[j])
+        }
+    }
+
+    // 3. For every `x` with Match edge `x -> node`, any `y` reached via Link from `x`.
+    let in_ms: [u32] = g.in_matches[u].view_of()
+    for i in 0u64..in_ms.len {
+        let x: u64 = in_ms[i].to_u64()
+        let x_links: [u32] = g.out_links[x].view_of()
+        for j in 0u64..x_links.len {
+            out.push(x_links[j])
+        }
+    }
+}
+
+/// Runs integer-indexed BFS from `starts` up to `max_depth` hops looking for `target_name`.
+/// Zero string allocations or clones during traversal.
+priv fn bfs_has_link(
+    g: DomainGraph,
+    starts: Vec<u32>,
+    target_name: view str,
+    max_depth: u64,
+    role_fn: Option<fn(str, str) -> bool>,
+) -> bool {
+    let num_nodes: u64 = g.names.len()
+    if num_nodes == 0u64 || starts.is_empty() { return false }
+
+    // Exact target ID fast path when `role_fn` is absent.
+    let exact_target: Option<u32> = g.name_to_id.get_cloned_str(target_name)
+    let with_matches: bool = role_fn.is_some()
+    if !with_matches && exact_target.is_none() {
+        return false
+    }
+
+    let visited: Vec<u8> = Vec.filled(num_nodes, 0u8)
+    let queue: Vec<u32> = Vec.with_capacity(starts.len() + 8u64)
+    let depths: Vec<u64> = Vec.with_capacity(starts.len() + 8u64)
+    let scratch: Vec<u32> = Vec.new()
+
+    for i in 0u64..starts.len() {
+        let s: u32 = starts[i]
+        let su: u64 = s.to_u64()
+        if visited[su] == 0u8 {
+            visited[su] = 1u8
+            queue.push(s)
+            depths.push(0u64)
+        }
+    }
+
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let node: u32 = queue[head]
+        let depth: u64 = depths[head]
+        head += 1u64
+
+        // Check goal condition.
+        if exact_target is .Some(tid) {
+            if node == tid { return true }
+        }
+        if role_fn is .Some(f) {
+            let rname: str = g.names[node.to_u64()].clone()
+            if rname == target_name || f(rname, target_name.to_owned()) {
+                return true
+            }
+        }
+
+        if depth >= max_depth {
+            continue
+        }
+
+        scratch.clear()
+        push_bfs_neighbors(g, node, with_matches, mut scratch)
+        let n_next: u64 = scratch.len()
+        for k in 0u64..n_next {
+            let succ: u32 = scratch[k]
+            let su: u64 = succ.to_u64()
+            if visited[su] == 0u8 {
+                visited[su] = 1u8
+                queue.push(succ)
+                depths.push(depth + 1u64)
+            }
+        }
+    }
+    false
+}
+
+/// Directed RBAC role hierarchy manager with multi-tenant domain support and pattern matching.
+pub struct RoleManager {
+    priv domains: std.SecureMap<str, DomainGraph>,
+    priv explicit_links: Vec<ExplicitLink>,
+    priv explicit_set: std.SecureMap<str, bool>,
+    pub max_hierarchy_level: u64,
+    priv role_matching_fn: Option<fn(str, str) -> bool>,
+    priv domain_matching_fn: Option<fn(str, str) -> bool>,
+}
+
+/// Encodes `(domain, name1, name2)` into a unique key for `explicit_set`.
+priv fn explicit_link_key(domain: str, name1: str, name2: str) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, domain.len())
+    out.push(":")
+    out.push(domain)
+    std.text.push_u64(mut out, name1.len())
+    out.push(":")
+    out.push(name1)
+    std.text.push_u64(mut out, name2.len())
+    out.push(":")
+    out.push(name2)
+    out
+}
+
+/// Resolves `Option<str>` domain to internal key (`DEFAULT_DOMAIN` if `.None` or empty).
+priv fn resolve_domain(domain: Option<str>) -> str {
+    match domain {
+        .Some(d) => if d.is_empty() { DEFAULT_DOMAIN } else { d.clone() },
+        .None => DEFAULT_DOMAIN,
+    }
+}
+
+/// Creates a new `RoleManager` with the given `max_hierarchy_level` (standard Casbin default: `10`).
+pub fn RoleManager.new(max_hierarchy_level: u64) -> RoleManager {
+    RoleManager {
+        domains: std.SecureMap.with_key(casbin_sip_key()),
+        explicit_links: Vec.new(),
+        explicit_set: std.SecureMap.with_key(casbin_sip_key()),
+        max_hierarchy_level,
+        role_matching_fn: .None,
+        domain_matching_fn: .None,
+    }
+}
+
+/// Creates a `RoleManager` with the standard default `max_hierarchy_level = 10`.
+pub fn RoleManager.default() -> RoleManager {
+    RoleManager.new(10u64)
+}
+
+/// Clears all domains, roles, and links while keeping matching functions and max depth.
+pub fn RoleManager.clear(mut rm: RoleManager) {
+    rm.domains.clear()
+    rm.explicit_links.clear()
+    rm.explicit_set.clear()
+}
+
+/// Configures optional role and/or domain pattern matching functions (e.g. `key_match`, `key_match2`).
+/// Automatically rebuilds all domain graphs from existing explicit links so patterns take effect immediately.
+pub fn RoleManager.set_matching_fn(
+    mut rm: RoleManager,
+    role_fn: Option<fn(str, str) -> bool>,
+    domain_fn: Option<fn(str, str) -> bool>,
+) {
+    rm.role_matching_fn = role_fn
+    rm.domain_matching_fn = domain_fn
+    rm.rebuild_from_explicit_links()
+}
+
+/// Configures only the role pattern matching function (preserving any domain matching function).
+pub fn RoleManager.set_role_matching_fn(mut rm: RoleManager, role_fn: Option<fn(str, str) -> bool>) {
+    rm.role_matching_fn = role_fn
+    rm.rebuild_from_explicit_links()
+}
+
+/// Configures only the domain pattern matching function (preserving any role matching function).
+pub fn RoleManager.set_domain_matching_fn(mut rm: RoleManager, domain_fn: Option<fn(str, str) -> bool>) {
+    rm.domain_matching_fn = domain_fn
+    rm.rebuild_from_explicit_links()
+}
+
+/// Rebuilds all domain graphs from `explicit_links`.
+priv fn RoleManager.rebuild_from_explicit_links(mut rm: RoleManager) {
+    rm.domains.clear()
+    let links: Vec<ExplicitLink> = std.mem.take(mut rm.explicit_links)
+    rm.explicit_set.clear()
+    for link in move links {
+        let dom: Option<str> = if link.domain == DEFAULT_DOMAIN { .None } else { .Some(link.domain) }
+        rm.add_link(link.name1, link.name2, dom)
+    }
+}
+
+/// Ensures `domain` exists in `rm.domains`, copying inherited links from matching pattern domains.
+priv fn RoleManager.ensure_domain(mut rm: RoleManager, domain: str) -> u64 {
+    if rm.domains.index_of_str_opt(domain) is .Some(idx) {
+        return idx
+    }
+    let idx: u64 = rm.domains.put(domain.clone(), DomainGraph.new())
+    if rm.domain_matching_fn is .Some(df) {
+        // Copy links from existing domains `src` where `df(domain, src)` holds.
+        let src_links: Vec<(str, str)> = Vec.new()
+        let n_links: u64 = rm.explicit_links.len()
+        for i in 0u64..n_links {
+            let link: view ExplicitLink = rm.explicit_links[i]
+            if link.domain != domain && df(domain, link.domain) {
+                src_links.push((link.name1.clone(), link.name2.clone()))
+            }
+        }
+        let rfn: Option<fn(str, str) -> bool> = rm.role_matching_fn
+        let graphs: [DomainGraph] = rm.domains.values_view_mut()
+        for pair in move src_links {
+            let id1: u32 = graphs[idx].intern(pair.0, rfn)
+            let id2: u32 = graphs[idx].intern(pair.1, rfn)
+            let _ = graphs[idx].add_link_edge(id1, id2)
+        }
+    }
+    idx
+}
+
+/// Adds an inheritance link `name1 -> name2` (meaning `name1` inherits role `name2`) in `domain`.
+pub fn RoleManager.add_link(mut rm: RoleManager, name1: str, name2: str, domain: Option<str>) {
+    if name1 == name2 {
+        return
+    }
+    let dom: str = resolve_domain(domain)
+    let key: str = explicit_link_key(dom, name1, name2)
+    if !rm.explicit_set.contains_str(key) {
+        rm.explicit_set.insert(move key, true)
+        rm.explicit_links.push(ExplicitLink {
+            domain: dom.clone(),
+            name1: name1.clone(),
+            name2: name2.clone(),
+        })
+    }
+
+    let dom_idx: u64 = rm.ensure_domain(dom)
+    let rfn: Option<fn(str, str) -> bool> = rm.role_matching_fn
+    let added: bool = false
+    {
+        let graphs: [DomainGraph] = rm.domains.values_view_mut()
+        let id1: u32 = graphs[dom_idx].intern(name1, rfn)
+        let id2: u32 = graphs[dom_idx].intern(name2, rfn)
+        added = graphs[dom_idx].add_link_edge(id1, id2)
+    }
+
+    // Propagate link to any already-existing domains matched by this pattern domain.
+    if added && dom != DEFAULT_DOMAIN {
+        if rm.domain_matching_fn is .Some(df) {
+            let affected: Vec<u64> = Vec.new()
+            let dkeys: [str] = rm.domains.keys_view()
+            for i in 0u64..dkeys.len {
+                if dkeys[i] != dom && df(dkeys[i].clone(), dom) {
+                    affected.push(i)
+                }
+            }
+            let graphs: [DomainGraph] = rm.domains.values_view_mut()
+            for k in 0u64..affected.len() {
+                let aidx: u64 = affected[k]
+                let id1: u32 = graphs[aidx].intern(name1, rfn)
+                let id2: u32 = graphs[aidx].intern(name2, rfn)
+                let _ = graphs[aidx].add_link_edge(id1, id2)
+            }
+        }
+    }
+}
+
+/// Checks whether `(name1, name2)` is still justified in `target_domain` by any remaining explicit link.
+priv fn RoleManager.link_is_justified(rm: RoleManager, name1: str, name2: str, target_domain: str) -> bool {
+    let n: u64 = rm.explicit_links.len()
+    for i in 0u64..n {
+        let link: view ExplicitLink = rm.explicit_links[i]
+        if link.name1 == name1 && link.name2 == name2 {
+            if link.domain == target_domain {
+                return true
+            }
+            if rm.domain_matching_fn is .Some(df) {
+                if df(target_domain, link.domain) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns domain indices matching `domain` (using `domain_matching_fn` if set).
+priv fn RoleManager.matched_domain_indices(rm: RoleManager, domain: Option<str>) -> Vec<u64> {
+    let dom: str = resolve_domain(domain)
+    let out: Vec<u64> = Vec.new()
+    match rm.domain_matching_fn {
+        .Some(df) => {
+            let dkeys: [str] = rm.domains.keys_view()
+            for i in 0u64..dkeys.len {
+                if dkeys[i] == dom || df(dom, dkeys[i].clone()) {
+                    out.push(i)
+                }
+            }
+        },
+        .None => {
+            if rm.domains.index_of_str_opt(dom) is .Some(idx) {
+                out.push(idx)
+            }
+        },
+    }
+    out
+}
+
+/// Returns `true` if `name` exists (directly or via `role_matching_fn`) in any matched domain.
+priv fn RoleManager.domain_has_role(rm: RoleManager, name: str, domain: Option<str>) -> bool {
+    let indices: Vec<u64> = rm.matched_domain_indices(domain)
+    let graphs: [DomainGraph] = rm.domains.values_view()
+    for i in 0u64..indices.len() {
+        let g: view DomainGraph = graphs[indices[i]]
+        if g.name_to_id.contains_str(name) {
+            return true
+        }
+        if rm.role_matching_fn is .Some(rf) {
+            for j in 0u64..g.names.len() {
+                if rf(name, g.names[j]) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Deletes the inheritance link `name1 -> name2` in `domain` if present, returning `true` if removed.
+pub fn RoleManager.delete_link_if_exists(mut rm: RoleManager, name1: str, name2: str, domain: Option<str>) -> bool {
+    if name1 == name2 {
+        return false
+    }
+    if !rm.domain_has_role(name1, domain) || !rm.domain_has_role(name2, domain) {
+        return false
+    }
+    rm.delete_link_unchecked(name1, name2, domain)
+}
+
+/// Deletes the inheritance link `name1 -> name2` in `domain`.
+pub fn RoleManager.delete_link(mut rm: RoleManager, name1: str, name2: str, domain: Option<str>) fails { CasbinError } {
+    if name1 == name2 {
+        return
+    }
+    if !rm.domain_has_role(name1, domain) || !rm.domain_has_role(name2, domain) {
+        fail CasbinError.RbacError { message: "role not found: ${name1} OR ${name2}" }
+    }
+    let _ = rm.delete_link_unchecked(name1, name2, domain)
+}
+
+priv fn RoleManager.delete_link_unchecked(mut rm: RoleManager, name1: str, name2: str, domain: Option<str>) -> bool {
+    let has_explicit_dom: bool = domain.is_some()
+    let dom: str = resolve_domain(domain)
+    let key: str = explicit_link_key(dom, name1, name2)
+    let _ = rm.explicit_set.remove(key)
+
+    let kept: Vec<ExplicitLink> = Vec.with_capacity(rm.explicit_links.len())
+    for link in move std.mem.take(mut rm.explicit_links) {
+        if !(link.domain == dom && link.name1 == name1 && link.name2 == name2) {
+            kept.push(move link)
+        }
+    }
+    rm.explicit_links = move kept
+
+    // Collect domain indices to clean up (`dom` plus any domains matched by `dom`).
+    let target_domains: Vec<str> = Vec.new()
+    target_domains.push(dom.clone())
+    if has_explicit_dom {
+        if rm.domain_matching_fn is .Some(df) {
+            let dkeys: [str] = rm.domains.keys_view()
+            for i in 0u64..dkeys.len {
+                if dkeys[i] != dom && df(dkeys[i].clone(), dom) {
+                    target_domains.push(dkeys[i].clone())
+                }
+            }
+        }
+    }
+
+    let removed_any: bool = false
+    for i in 0u64..target_domains.len() {
+        let td: str = target_domains[i].clone()
+        if !rm.link_is_justified(name1, name2, td) {
+            if rm.domains.index_of_str_opt(td) is .Some(gidx) {
+                let graphs: [DomainGraph] = rm.domains.values_view_mut()
+                let id1_opt: Option<u32> = graphs[gidx].name_to_id.get_cloned_str(name1)
+                let id2_opt: Option<u32> = graphs[gidx].name_to_id.get_cloned_str(name2)
+                if id1_opt is .Some(id1) {
+                    if id2_opt is .Some(id2) {
+                        if graphs[gidx].remove_link_edge(id1, id2) {
+                            removed_any = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    removed_any
+}
+
+/// Zero-allocation variant of `has_link` taking borrowed `view str` arguments
+/// (empty `domain` selects the default domain). Used on the matcher hot path.
+pub fn RoleManager.has_link_view(rm: RoleManager, name1: view str, name2: view str, domain: view str) -> bool {
+    if name1 == name2 {
+        return true
+    }
+    let dom_opt: Option<str> = if domain.is_empty() { .None } else { .Some(domain.to_owned()) }
+    let indices: Vec<u64> = rm.matched_domain_indices(dom_opt)
+    if indices.is_empty() {
+        return false
+    }
+    let graphs: [DomainGraph] = rm.domains.values_view()
+    let rfn: Option<fn(str, str) -> bool> = rm.role_matching_fn
+
+    for i in 0u64..indices.len() {
+        let g: view DomainGraph = graphs[indices[i]]
+        let starts: Vec<u32> = Vec.new()
+        match g.name_to_id.get_cloned_str(name1) {
+            .Some(id) => {
+                starts.push(id)
+            },
+            .None => {
+                if rfn is .Some(f) {
+                    let n1_owned: str = name1.to_owned()
+                    for nid in 0u64..g.names.len() {
+                        if f(n1_owned, g.names[nid]) {
+                            starts.push(nid.to_u32())
+                        }
+                    }
+                }
+            },
+        }
+        if !starts.is_empty() {
+            if bfs_has_link(g, starts, name2, rm.max_hierarchy_level, rfn) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether `name1` inherits role `name2` (directly or transitively within `max_hierarchy_level`)
+/// in `domain`. Returns `true` immediately if `name1 == name2`.
+pub fn RoleManager.has_link(rm: RoleManager, name1: str, name2: str, domain: Option<str>) -> bool {
+    match domain {
+        .Some(d) => rm.has_link_view(name1, name2, d),
+        .None => rm.has_link_view(name1, name2, ""),
+    }
+}
+
+/// Returns direct roles inherited by `name` in `domain` (deduplicated).
+pub fn RoleManager.get_roles(rm: RoleManager, name: str, domain: Option<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(casbin_sip_key())
+    let indices: Vec<u64> = rm.matched_domain_indices(domain)
+    let graphs: [DomainGraph] = rm.domains.values_view()
+    let with_matches: bool = rm.role_matching_fn.is_some()
+    let scratch: Vec<u32> = Vec.new()
+
+    for i in 0u64..indices.len() {
+        let g: view DomainGraph = graphs[indices[i]]
+        let start_ids: Vec<u32> = Vec.new()
+        match g.name_to_id.get_view_str(name) {
+            .Some(id) => start_ids.push(id),
+            .None => {
+                if rm.role_matching_fn is .Some(f) {
+                    for nid in 0u64..g.names.len() {
+                        if f(name, g.names[nid]) {
+                            start_ids.push(nid.to_u32())
+                        }
+                    }
+                }
+            },
+        }
+        for s_idx in 0u64..start_ids.len() {
+            scratch.clear()
+            push_bfs_neighbors(g, start_ids[s_idx], with_matches, mut scratch)
+            for k in 0u64..scratch.len() {
+                let rname: view str = g.names[scratch[k].to_u64()]
+                if !seen.contains_str(rname) {
+                    seen.insert(rname.to_owned(), true)
+                    out.push(rname.to_owned())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns direct users/subjects that have role `name` in `domain` (deduplicated).
+pub fn RoleManager.get_users(rm: RoleManager, name: str, domain: Option<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(casbin_sip_key())
+    let indices: Vec<u64> = rm.matched_domain_indices(domain)
+    let graphs: [DomainGraph] = rm.domains.values_view()
+
+    for i in 0u64..indices.len() {
+        let g: view DomainGraph = graphs[indices[i]]
+        let target_ids: Vec<u32> = Vec.new()
+        match g.name_to_id.get_view_str(name) {
+            .Some(id) => target_ids.push(id),
+            .None => {
+                if rm.role_matching_fn is .Some(f) {
+                    for nid in 0u64..g.names.len() {
+                        if f(name, g.names[nid]) {
+                            target_ids.push(nid.to_u32())
+                        }
+                    }
+                }
+            },
+        }
+        for t_idx in 0u64..target_ids.len() {
+            let tid: u64 = target_ids[t_idx].to_u64()
+            let incoming: [u32] = g.in_links[tid].view_of()
+            for k in 0u64..incoming.len {
+                let uname: view str = g.names[incoming[k].to_u64()]
+                if !seen.contains_str(uname) {
+                    seen.insert(uname.to_owned(), true)
+                    out.push(uname.to_owned())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Detects the first cycle in explicit role links using an iterative 3-color DFS.
+/// Returns `.Some("a -> b -> a")` if a cycle exists, or `.None` if acyclic.
+pub fn RoleManager.detect_cycle(rm: RoleManager) -> Option<str> {
+    if rm.explicit_links.is_empty() {
+        return .None
+    }
+
+    // Collect distinct node names in sorted order for deterministic cycle reporting.
+    let node_names: Vec<str> = Vec.new()
+    let name_seen: std.SecureMap<str, bool> = std.SecureMap.with_key(casbin_sip_key())
+    for i in 0u64..rm.explicit_links.len() {
+        let l: view ExplicitLink = rm.explicit_links[i]
+        if !name_seen.contains_str(l.name1) {
+            name_seen.insert(l.name1.clone(), true)
+            node_names.push(l.name1.clone())
+        }
+        if !name_seen.contains_str(l.name2) {
+            name_seen.insert(l.name2.clone(), true)
+            node_names.push(l.name2.clone())
+        }
+    }
+    node_names.sort()
+
+    let n: u64 = node_names.len()
+    let name_to_id: std.SecureMap<str, u32> = std.SecureMap.with_key(casbin_sip_key())
+    let adj: Vec<Vec<u32>> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        name_to_id.insert(node_names[i].clone(), i.to_u32())
+        adj.push(Vec.new())
+    }
+    for i in 0u64..rm.explicit_links.len() {
+        let l: view ExplicitLink = rm.explicit_links[i]
+        let Some(u) = name_to_id.get_view_str(l.name1) else { continue }
+        let Some(v) = name_to_id.get_view_str(l.name2) else { continue }
+        if !vec_u32_contains(adj[u.to_u64()], v) {
+            adj[u.to_u64()].push(v)
+        }
+    }
+    for i in 0u64..n {
+        adj[i].sort()
+    }
+
+    // 0 = unvisited, 1 = on current DFS path, 2 = finished.
+    let state: Vec<u8> = Vec.filled(n, 0u8)
+    let path: Vec<u32> = Vec.new()
+    let stack_node: Vec<u32> = Vec.new()
+    let stack_pos: Vec<u64> = Vec.new()
+
+    for root_u64 in 0u64..n {
+        if state[root_u64] != 0u8 { continue }
+        let root: u32 = root_u64.to_u32()
+        state[root_u64] = 1u8
+        path.clear()
+        stack_node.clear()
+        stack_pos.clear()
+        path.push(root)
+        stack_node.push(root)
+        stack_pos.push(0u64)
+
+        while !stack_node.is_empty() {
+            let top_idx: u64 = stack_node.len() - 1u64
+            let u: u32 = stack_node[top_idx]
+            let pos: u64 = stack_pos[top_idx]
+            let deg: u64 = adj[u.to_u64()].len()
+
+            if pos >= deg {
+                let _ = stack_node.pop() ?? 0u32
+                let _ = stack_pos.pop() ?? 0u64
+                let popped: u32 = path.pop() ?? 0u32
+                state[popped.to_u64()] = 2u8
+                continue
+            }
+
+            stack_pos[top_idx] = pos + 1u64
+            let v: u32 = adj[u.to_u64()][pos]
+            let st: u8 = state[v.to_u64()]
+            if st == 2u8 {
+                continue
+            }
+            if st == 1u8 {
+                // Found back-edge to `v`: build `a -> b -> ... -> a`.
+                let start_pos: u64 = 0u64
+                for pi in 0u64..path.len() {
+                    if path[pi] == v {
+                        start_pos = pi
+                        break
+                    }
+                }
+                let out: str = ""
+                for pi in start_pos..path.len() {
+                    if pi > start_pos { out.push(" -> ") }
+                    out.push(node_names[path[pi].to_u64()])
+                }
+                out.push(" -> ")
+                out.push(node_names[v.to_u64()])
+                return .Some(move out)
+            }
+            state[v.to_u64()] = 1u8
+            path.push(v)
+            stack_node.push(v)
+            stack_pos.push(0u64)
+        }
+    }
+    .None
+}
+
+/// Simple wildcard matcher (`*` matches anything, else exact equality), useful for domain patterns.
+pub fn wildcard_match(key1: str, key2: str) -> bool {
+    key2 == "*" || key1 == key2
+}

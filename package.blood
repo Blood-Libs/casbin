@@ -1,0 +1,13 @@
+/// Pure Blood Casbin authorization library — PERM (Policy, Effect, Request, Matchers) engine
+/// supporting ACL, RBAC, multi-tenant RBAC with domains, ABAC (structured attributes + `eval`),
+/// deny-override, priority, subject-priority, pattern matching, and CIDR IP matching.
+/// Zero capabilities (`caps: []`), zero `unsafe`, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "casbin"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "regex", source: .Blood }
+    ]
+}

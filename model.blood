@@ -1,0 +1,790 @@
+/// PERM model parser (`.conf` INI format), `PolicyEffect`, `Assertion`, and `Model`.
+namespace casbin
+
+/// Supported Casbin `[policy_effect]` expressions.
+@derive(Copy, std.Eq, std.Show)
+pub enum PolicyEffect {
+    /// `some(where (p.eft == allow))`
+    AllowOverride,
+    /// `!some(where (p.eft == deny))`
+    DenyOverride,
+    /// `some(where (p.eft == allow)) && !some(where (p.eft == deny))`
+    AllowAndDeny,
+    /// `priority(p.eft) || deny`
+    Priority,
+    /// `subjectPriority(p.eft) || deny`
+    SubjectPriority,
+}
+
+/// ASCII whitespace predicate (`' '`, `'\t'`, `'\r'`, `'\n'`).
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// ASCII lowercase conversion for a single byte.
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Returns an ASCII-lowercased copy of `s`.
+priv fn to_ascii_lower(s: str) -> str {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(ascii_lower_byte(bytes[i]))
+    }
+    out.to_str() catch { std.Malformed {} => s.clone() }
+}
+
+/// Strips a leading UTF-8 BOM (`0xEF 0xBB 0xBF`) if present.
+pub fn strip_utf8_bom(s: str) -> view str {
+    let bytes: [u8] = s
+    if bytes.len >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        s[3u64..bytes.len]
+    } else {
+        s
+    }
+}
+
+/// Finds the byte index just past the closing quote of a string literal starting at `bytes[i]`.
+priv fn scan_string_literal_end(bytes: [u8], i: u64) -> u64 {
+    let quote: u8 = bytes[i]
+    let end: u64 = i + 1u64
+    while end < bytes.len && bytes[end] != quote {
+        if bytes[end] == '\\' {
+            end += 1u64
+        }
+        if end < bytes.len {
+            end += 1u64
+        }
+    }
+    if end < bytes.len { end + 1u64 } else { bytes.len }
+}
+
+/// Returns the first index of a comment marker byte outside string literals.
+priv fn find_comment_byte(s: str, allow_semicolon: bool) -> Option<u64> {
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if b == '"' || b == '\'' {
+            i = scan_string_literal_end(bytes, i)
+        } else if b == '#' || (allow_semicolon && b == ';') {
+            return .Some(i)
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+/// Removes trailing `#` comments outside string literals and trims trailing whitespace.
+pub fn remove_comment(s: str) -> str {
+    let cut: view str = match find_comment_byte(s, false) {
+        .Some(idx) => s[0u64..idx],
+        .None => s,
+    }
+    trim_end_view(cut).to_owned()
+}
+
+/// Trims leading ASCII whitespace, returning a borrowed view.
+priv fn trim_start_view(s: str) -> view str {
+    let bytes: [u8] = s
+    let start: u64 = 0u64
+    while start < bytes.len && is_ws(bytes[start]) {
+        start += 1u64
+    }
+    s[start..bytes.len]
+}
+
+/// Trims trailing ASCII whitespace, returning a borrowed view.
+priv fn trim_end_view(s: str) -> view str {
+    let bytes: [u8] = s
+    let end: u64 = bytes.len
+    while end > 0u64 && is_ws(bytes[end - 1u64]) {
+        end -= 1u64
+    }
+    s[0u64..end]
+}
+
+/// Trims leading and trailing ASCII whitespace, returning a borrowed view.
+priv fn trim_view(s: str) -> view str {
+    let bytes: [u8] = s
+    let start: u64 = 0u64
+    while start < bytes.len && is_ws(bytes[start]) {
+        start += 1u64
+    }
+    let end: u64 = bytes.len
+    while end > start && is_ws(bytes[end - 1u64]) {
+        end -= 1u64
+    }
+    s[start..end]
+}
+
+/// Removes inline `#` / `;` comments while preserving a trailing `\` line continuation.
+priv fn remove_ini_inline_comment(line: str) -> str {
+    let has_cont: bool = line.ends_with("\\")
+    let body: view str = if has_cont { line[0u64..(line.len() - 1u64)] } else { line }
+    let cut: view str = match find_comment_byte(body, true) {
+        .Some(idx) => body[0u64..idx],
+        .None => body,
+    }
+    let trimmed: view str = trim_end_view(cut)
+    if has_cont {
+        let out: str = trimmed.to_owned()
+        out.push("\\")
+        out
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Splits `s` into lines handling both `\r\n` and `\n`.
+priv fn split_lines_raw(s: str) -> Vec<str> {
+    let clean: view str = strip_utf8_bom(s)
+    let bytes: [u8] = clean
+    let n: u64 = bytes.len
+    let res: Vec<str> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == '\n' {
+            let end: u64 = if i > start && bytes[i - 1u64] == '\r' { i - 1u64 } else { i }
+            res.push(clean[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let end: u64 = if bytes[n - 1u64] == '\r' { n - 1u64 } else { n }
+        res.push(clean[start..end].clone())
+    }
+    res
+}
+
+/// Parsed INI configuration used for Casbin `.conf` files.
+pub struct Config {
+    priv sections: std.SecureMap<str, std.SecureMap<str, str>>,
+}
+
+/// Creates an empty `Config`.
+pub fn Config.new() -> Config {
+    Config { sections: std.SecureMap.with_key(casbin_sip_key()) }
+}
+
+/// Adds or overwrites an option inside `section`.
+pub fn Config.add(mut c: Config, section: str, option: str, value: str) {
+    let sec_name: str = if section.is_empty() { "default" } else { to_ascii_lower(section) }
+    let opt_name: str = to_ascii_lower(option)
+    match c.sections.index_of_str_opt(sec_name) {
+        .Some(idx) => {
+            c.sections.with_value_mut(idx) { mut tbl =>
+                tbl.insert(opt_name.clone(), value.clone())
+            }
+        },
+        .None => {
+            let tbl: std.SecureMap<str, str> = std.SecureMap.with_key(casbin_sip_key())
+            tbl.insert(move opt_name, value.clone())
+            c.sections.insert(move sec_name, move tbl)
+        },
+    }
+}
+
+/// Gets a value by `(section, key)`.
+pub fn Config.get_in(c: Config, section: str, key: str) -> Option<str> {
+    let sec: str = if section.is_empty() { "default" } else { to_ascii_lower(section) }
+    let opt: str = to_ascii_lower(key)
+    let Some(tbl) = c.sections.get_view_str(sec) else { return .None }
+    tbl.get_cloned_str(opt)
+}
+
+/// Gets a value using Casbin's `"section::key"` or `"key"` (default section) syntax.
+pub fn Config.get(c: Config, path: str) -> Option<str> {
+    let sep: Option<u64> = try { .Some(path.find("::")?) } catch { NotFound {} => .None }
+    match sep {
+        .Some(idx) => Config.get_in(c, path[0u64..idx].clone(), path[(idx + 2u64)..path.len()].clone()),
+        .None => Config.get_in(c, "default", path),
+    }
+}
+
+/// Parses an INI/PERM configuration string, supporting `#`/`;` comments and `\` continuations.
+pub fn Config.from_str(text: str) -> Config fails { CasbinError } {
+    let cfg: Config = Config.new()
+    let lines: Vec<str> = split_lines_raw(text)
+    let n: u64 = lines.len()
+    let section: str = ""
+    let i: u64 = 0u64
+
+    while i < n {
+        let line_no: u64 = i + 1u64
+        let raw_trimmed: view str = trim_view(lines[i])
+        i += 1u64
+        if raw_trimmed.is_empty() || raw_trimmed.starts_with("#") || raw_trimmed.starts_with(";") {
+            continue
+        }
+        if raw_trimmed.starts_with("[") && raw_trimmed.ends_with("]") && raw_trimmed.len() >= 2u64 {
+            section = trim_view(raw_trimmed[1u64..(raw_trimmed.len() - 1u64)]).to_owned()
+            continue
+        }
+
+        let next_section: str = ""
+        let acc: str = remove_ini_inline_comment(raw_trimmed)
+        while acc.ends_with("\\") {
+            acc = trim_end_view(acc[0u64..(acc.len() - 1u64)]).to_owned()
+            if i >= n { break }
+            let inner: view str = trim_view(lines[i])
+            i += 1u64
+            if inner.is_empty() || inner.starts_with("#") || inner.starts_with(";") {
+                continue
+            }
+            if inner.starts_with("[") && inner.ends_with("]") && inner.len() >= 2u64 {
+                next_section = trim_view(inner[1u64..(inner.len() - 1u64)]).to_owned()
+                break
+            }
+            let cleaned: str = remove_ini_inline_comment(inner)
+            if !acc.is_empty() && !cleaned.is_empty() {
+                let last_b: u8 = acc.byte(acc.len() - 1u64)
+                let first_b: u8 = cleaned.byte(0u64)
+                // Preserve spacing only when needed so multi-line identifiers/operators stay clean.
+                if last_b != ' ' && first_b != ' ' && last_b != '\\' {
+                    // Notice upstream testini expects `r.sub==p.sub \` + `&&r.obj==p.obj` -> `r.sub==p.sub&&r.obj==p.obj`
+                    // while `r.obj == p.obj \` + `&& r.act == p.act` -> `r.obj == p.obj&& r.act == p.act` (both valid in lexer).
+                }
+            }
+            acc.push(cleaned)
+        }
+
+        // Trim trailing whitespace and stray backslashes.
+        let end: u64 = acc.len()
+        while end > 0u64 {
+            let b: u8 = acc.byte(end - 1u64)
+            if is_ws(b) || b == '\\' {
+                end -= 1u64
+            } else {
+                break
+            }
+        }
+        let final_line: view str = acc[0u64..end]
+        let eq_idx: Option<u64> = try { .Some(final_line.find("=")?) } catch { NotFound {} => .None }
+        let Some(pos) = eq_idx else {
+            fail CasbinError.ConfigError { line: line_no, message: "expected 'key = value', found '${final_line}'" }
+        }
+        let opt_key: str = trim_view(final_line[0u64..pos]).to_owned()
+        let opt_val: str = trim_view(final_line[(pos + 1u64)..final_line.len()]).to_owned()
+        if opt_key.is_empty() {
+            fail CasbinError.ConfigError { line: line_no, message: "empty option key" }
+        }
+        cfg.add(section, opt_key, opt_val)
+        if !next_section.is_empty() {
+            section = move next_section
+        }
+    }
+    cfg
+}
+
+/// Normalizes a policy effect expression into a `PolicyEffect` enum.
+/// Accepts both `p.eft` and `p_eft` (and `p2.eft`, etc.) with flexible spacing.
+pub fn parse_policy_effect(raw: str) -> PolicyEffect fails { CasbinError } {
+    let cleaned: str = remove_comment(raw)
+    // Strip all ASCII whitespace so minor spacing differences still match cleanly.
+    let bytes: [u8] = cleaned
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len)
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if is_ws(b) {
+            i += 1u64
+            continue
+        }
+        // Normalize `p<digits>.eft` or `p<digits>_eft` -> `p.eft`.
+        if b == 'p' {
+            let j: u64 = i + 1u64
+            while j < bytes.len && bytes[j] >= '0' && bytes[j] <= '9' {
+                j += 1u64
+            }
+            if j + 4u64 <= bytes.len
+                && (bytes[j] == '.' || bytes[j] == '_')
+                && bytes[j + 1u64] == 'e'
+                && bytes[j + 2u64] == 'f'
+                && bytes[j + 3u64] == 't'
+            {
+                let after_ok: bool = j + 4u64 == bytes.len
+                    || !(bytes[j + 4u64] >= 'a' && bytes[j + 4u64] <= 'z')
+                if after_ok {
+                    out.push_str("p.eft")
+                    i = j + 4u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    let norm: str = out.to_str() catch { std.Malformed {} => cleaned.clone() }
+    if norm == "some(where(p.eft==allow))" {
+        return PolicyEffect.AllowOverride
+    }
+    if norm == "!some(where(p.eft==deny))" {
+        return PolicyEffect.DenyOverride
+    }
+    if norm == "some(where(p.eft==allow))&&!some(where(p.eft==deny))" {
+        return PolicyEffect.AllowAndDeny
+    }
+    if norm == "priority(p.eft)||deny" {
+        return PolicyEffect.Priority
+    }
+    if norm == "subjectPriority(p.eft)||deny" {
+        return PolicyEffect.SubjectPriority
+    }
+    fail CasbinError.UnsupportedEffect { effect: cleaned }
+}
+
+/// Encodes a policy rule slice into a collision-free length-prefixed key for `SecureMap` dedup.
+pub fn encode_rule_key(rule: [str]) -> str {
+    let out: str = ""
+    for i in 0u64..rule.len {
+        std.text.push_u64(mut out, rule[i].len())
+        out.push(":")
+        out.push(rule[i])
+    }
+    out
+}
+
+/// A single PERM model assertion (e.g. `r`, `p`, `p2`, `g`, `g2`, `e`, `m`).
+pub struct Assertion {
+    pub key: str,
+    pub value: str,
+    /// Full Casbin tokens (`r_sub`, `p_obj`, ...) for `r` / `p` assertions.
+    pub tokens: Vec<str>,
+    /// Unprefixed field names (`sub`, `obj`, `act`, `eft`, ...) for `r` / `p` assertions.
+    pub field_names: Vec<str>,
+    /// Ordered policy rows (for `p*` and `g*` assertions).
+    pub policy: Vec<Vec<str>>,
+    /// HashDoS-safe O(1) deduplication index mapping `encode_rule_key(rule) -> row_index`.
+    priv policy_index: std.SecureMap<str, u64>,
+    /// Precomputed index of `eft` field in `p*` definitions, if present.
+    pub eft_index: Option<u64>,
+    /// Precomputed index of `dom` field in `p*` definitions, if present.
+    pub dom_index: Option<u64>,
+    /// Precomputed index of `priority` field in `p*` definitions, if present.
+    pub priority_index: Option<u64>,
+    /// Number of `_` placeholders in `g*` definitions (2 = user/role, 3 = user/role/domain).
+    pub role_token_count: u64,
+}
+
+/// Builds a new `Assertion` from a section (`r`, `p`, `g`, `e`, `m`), key, and value.
+pub fn Assertion.new(sec: str, key: str, value: str) -> Assertion {
+    let cleaned: str = remove_comment(value)
+    let tokens: Vec<str> = Vec.new()
+    let field_names: Vec<str> = Vec.new()
+    let eft_index: Option<u64> = .None
+    let dom_index: Option<u64> = .None
+    let priority_index: Option<u64> = .None
+    let role_token_count: u64 = 0u64
+
+    if sec == "r" || sec == "p" {
+        let parts: Vec<str> = cleaned.split(",")
+        let n: u64 = parts.len()
+        for i in 0u64..n {
+            let fname: str = trim_view(parts[i]).to_owned()
+            if !fname.is_empty() {
+                let idx: u64 = field_names.len()
+                if fname == "eft" { eft_index = .Some(idx) }
+                if fname == "dom" { dom_index = .Some(idx) }
+                if fname == "priority" { priority_index = .Some(idx) }
+                tokens.push("${key}_${fname}")
+                field_names.push(move fname)
+            }
+        }
+    } else if sec == "g" {
+        let parts: Vec<str> = cleaned.split(",")
+        for i in 0u64..parts.len() {
+            if !trim_view(parts[i]).is_empty() {
+                role_token_count += 1u64
+            }
+        }
+    }
+
+    Assertion {
+        key: key.clone(),
+        value: move cleaned,
+        tokens: move tokens,
+        field_names: move field_names,
+        policy: Vec.new(),
+        policy_index: std.SecureMap.with_key(casbin_sip_key()),
+        eft_index,
+        dom_index,
+        priority_index,
+        role_token_count,
+    }
+}
+
+/// Returns `true` if `rule` already exists in `a` (O(1) via `SecureMap`).
+pub fn Assertion.has_policy(a: Assertion, rule: [str]) -> bool {
+    let k: str = encode_rule_key(rule)
+    a.policy_index.contains_str(k)
+}
+
+/// Appends `rule` if not already present, returning `true` when inserted.
+pub fn Assertion.add_policy(mut a: Assertion, move rule: Vec<str>) -> bool {
+    let k: str = encode_rule_key(rule.view_of())
+    if a.policy_index.contains_str(k) {
+        return false
+    }
+    let idx: u64 = a.policy.len()
+    a.policy.push(move rule)
+    a.policy_index.insert(move k, idx)
+    true
+}
+
+/// Removes `rule` preserving order of remaining policies, returning `true` if removed.
+pub fn Assertion.remove_policy(mut a: Assertion, rule: [str]) -> bool {
+    let k: str = encode_rule_key(rule)
+    let Some(idx_view) = a.policy_index.get_view_str(k) else { return false }
+    let idx: u64 = idx_view
+    let n: u64 = a.policy.len()
+    let rebuilt: Vec<Vec<str>> = Vec.with_capacity(n - 1u64)
+    let i: u64 = 0u64
+    for row in move std.mem.take(mut a.policy) {
+        if i != idx {
+            rebuilt.push(move row)
+        }
+        i += 1u64
+    }
+    a.policy = move rebuilt
+    a.rebuild_index()
+    true
+}
+
+/// Rebuilds the internal `SecureMap` policy index from `a.policy`.
+priv fn Assertion.rebuild_index(mut a: Assertion) {
+    a.policy_index.clear()
+    let n: u64 = a.policy.len()
+    for i in 0u64..n {
+        let k: str = encode_rule_key(a.policy[i].view_of())
+        a.policy_index.insert(move k, i)
+    }
+}
+
+/// Replaces all policies in `a` (deduplicating in order) and rebuilds the index.
+pub fn Assertion.set_policies(mut a: Assertion, move rules: Vec<Vec<str>>) {
+    a.policy.clear()
+    a.policy_index.clear()
+    for rule in move rules {
+        let _ = a.add_policy(move rule)
+    }
+}
+
+/// Clears all policies in `a`.
+pub fn Assertion.clear_policy(mut a: Assertion) {
+    a.policy.clear()
+    a.policy_index.clear()
+}
+
+/// Returns the field index for an unprefixed field name (e.g. `"sub"` -> `0`).
+pub fn Assertion.field_index(a: Assertion, name: str) -> Option<u64> {
+    let n: u64 = a.field_names.len()
+    for i in 0u64..n {
+        if a.field_names[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Checks whether a policy `rule` matches a filter starting at `field_index`.
+priv fn rule_matches_filter(rule: [str], field_index: u64, field_values: [str]) -> bool {
+    for i in 0u64..field_values.len {
+        let fv: view str = field_values[i]
+        if !fv.is_empty() {
+            let pos: u64 = field_index + i
+            if pos >= rule.len || rule[pos] != fv {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Casbin PERM Model holding sections `r`, `p`, `g`, `e`, and `m`.
+pub struct Model {
+    pub r: std.SecureMap<str, Assertion>,
+    pub p: std.SecureMap<str, Assertion>,
+    pub g: std.SecureMap<str, Assertion>,
+    pub e: std.SecureMap<str, Assertion>,
+    pub m: std.SecureMap<str, Assertion>,
+}
+
+/// Creates an empty `Model`.
+pub fn Model.new() -> Model {
+    Model {
+        r: std.SecureMap.with_key(casbin_sip_key()),
+        p: std.SecureMap.with_key(casbin_sip_key()),
+        g: std.SecureMap.with_key(casbin_sip_key()),
+        e: std.SecureMap.with_key(casbin_sip_key()),
+        m: std.SecureMap.with_key(casbin_sip_key()),
+    }
+}
+
+/// Adds a section definition (fluent programmatic model builder).
+/// Returns `true` if `value` was non-empty and the section was valid (`r`, `p`, `g`, `e`, `m`).
+pub fn Model.add_def(mut m: Model, sec: str, key: str, value: str) -> bool {
+    let ast: Assertion = Assertion.new(sec, key, value)
+    if ast.value.is_empty() {
+        return false
+    }
+    if sec == "r" {
+        m.r.insert(key.clone(), move ast)
+        true
+    } else if sec == "p" {
+        m.p.insert(key.clone(), move ast)
+        true
+    } else if sec == "g" {
+        m.g.insert(key.clone(), move ast)
+        true
+    } else if sec == "e" {
+        m.e.insert(key.clone(), move ast)
+        true
+    } else if sec == "m" {
+        m.m.insert(key.clone(), move ast)
+        true
+    } else {
+        false
+    }
+}
+
+/// Formats a numbered section key (`"p"` for 1, `"p2"` for 2, ...).
+priv fn section_key_at(sec: str, idx: u64) -> str {
+    if idx == 1u64 { sec.clone() } else { "${sec}${idx}" }
+}
+
+/// Loads all numbered assertions (`sec`, `sec2`, `sec3`, ...) for one PERM section from `cfg`.
+priv fn load_model_section(mut m: Model, cfg: Config, sec: str, ini_section: str) {
+    let idx: u64 = 1u64
+    while true {
+        let key: str = section_key_at(sec, idx)
+        match cfg.get_in(ini_section, key) {
+            .Some(val) => {
+                if !m.add_def(sec, key, val) {
+                    break
+                }
+                idx += 1u64
+            },
+            .None => break,
+        }
+    }
+}
+
+/// Parses a Casbin PERM model from a `.conf` string.
+pub fn Model.from_str(conf: str) -> Model fails { CasbinError } {
+    let cfg: Config = Config.from_str(conf)?
+    let model: Model = Model.new()
+    load_model_section(mut model, cfg, "r", "request_definition")
+    load_model_section(mut model, cfg, "p", "policy_definition")
+    load_model_section(mut model, cfg, "e", "policy_effect")
+    load_model_section(mut model, cfg, "m", "matchers")
+    load_model_section(mut model, cfg, "g", "role_definition")
+
+    if model.r.is_empty() {
+        fail CasbinError.ModelError { section: "r", message: "missing [request_definition]" }
+    }
+    if model.p.is_empty() {
+        fail CasbinError.ModelError { section: "p", message: "missing [policy_definition]" }
+    }
+    if model.e.is_empty() {
+        fail CasbinError.ModelError { section: "e", message: "missing [policy_effect]" }
+    }
+    if model.m.is_empty() {
+        fail CasbinError.ModelError { section: "m", message: "missing [matchers]" }
+    }
+    model
+}
+
+/// Borrows an assertion by `(sec, key)` without copying.
+pub fn Model.get_assertion_view(m: Model, sec: str, key: str) -> Option<view Assertion> {
+    if sec == "r" { m.r.get_view_str(key) }
+    else if sec == "p" { m.p.get_view_str(key) }
+    else if sec == "g" { m.g.get_view_str(key) }
+    else if sec == "e" { m.e.get_view_str(key) }
+    else if sec == "m" { m.m.get_view_str(key) }
+    else { .None }
+}
+
+/// Returns `true` if the model defines `(sec, key)`.
+pub fn Model.has_assertion(m: Model, sec: str, key: str) -> bool {
+    Model.get_assertion_view(m, sec, key).is_some()
+}
+
+/// Helper to mutate an `Assertion` in section `p` or `g` by `ptype`.
+priv fn add_policy_in_map(mut tbl: std.SecureMap<str, Assertion>, ptype: str, move rule: Vec<str>) -> bool {
+    let Some(idx) = tbl.index_of_str_opt(ptype) else { return false }
+    let vals: [Assertion] = tbl.values_view_mut()
+    vals[idx].add_policy(move rule)
+}
+
+/// Adds a single policy rule to `(sec, ptype)` (`sec` is `"p"` or `"g"`).
+pub fn Model.add_policy(mut m: Model, sec: str, ptype: str, move rule: Vec<str>) -> bool {
+    if sec == "p" {
+        add_policy_in_map(mut m.p, ptype, move rule)
+    } else if sec == "g" {
+        add_policy_in_map(mut m.g, ptype, move rule)
+    } else {
+        false
+    }
+}
+
+/// Atomically adds multiple rules to `(sec, ptype)`; returns `false` without modifying if any exists.
+pub fn Model.add_policies(mut m: Model, sec: str, ptype: str, move rules: Vec<Vec<str>>) -> bool {
+    let Some(ast) = Model.get_assertion_view(m, sec, ptype) else { return false }
+    // Check for duplicates against existing policies and within the batch itself.
+    let batch_seen: std.SecureMap<str, bool> = std.SecureMap.with_key(casbin_sip_key())
+    for i in 0u64..rules.len() {
+        let k: str = encode_rule_key(rules[i].view_of())
+        if ast.policy_index.contains_str(k) || batch_seen.contains_str(k) {
+            return false
+        }
+        batch_seen.insert(move k, true)
+    }
+    for rule in move rules {
+        let _ = m.add_policy(sec, ptype, move rule)
+    }
+    true
+}
+
+/// Checks whether `(sec, ptype)` contains `rule`.
+pub fn Model.has_policy(m: Model, sec: str, ptype: str, rule: [str]) -> bool {
+    let Some(ast) = Model.get_assertion_view(m, sec, ptype) else { return false }
+    ast.has_policy(rule)
+}
+
+/// Returns a cloned list of all policies in `(sec, ptype)`.
+pub fn Model.get_policy(m: Model, sec: str, ptype: str) -> Vec<Vec<str>> {
+    let Some(ast) = Model.get_assertion_view(m, sec, ptype) else { return Vec.new() }
+    ast.policy.clone()
+}
+
+/// Returns policies in `(sec, ptype)` matching `field_values` starting at `field_index`.
+pub fn Model.get_filtered_policy(m: Model, sec: str, ptype: str, field_index: u64, field_values: [str]) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = Vec.new()
+    let Some(ast) = Model.get_assertion_view(m, sec, ptype) else { return out }
+    let n: u64 = ast.policy.len()
+    for i in 0u64..n {
+        if rule_matches_filter(ast.policy[i].view_of(), field_index, field_values) {
+            out.push(ast.policy[i].clone())
+        }
+    }
+    out
+}
+
+/// Returns distinct values at `field_index` in `(sec, ptype)` preserving first-seen order.
+pub fn Model.get_values_for_field_in_policy(m: Model, sec: str, ptype: str, field_index: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(casbin_sip_key())
+    let Some(ast) = Model.get_assertion_view(m, sec, ptype) else { return out }
+    let n: u64 = ast.policy.len()
+    for i in 0u64..n {
+        let row: [str] = ast.policy[i].view_of()
+        if field_index < row.len {
+            let val: view str = row[field_index]
+            if !seen.contains_str(val) {
+                seen.insert(val.to_owned(), true)
+                out.push(val.to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// Removes a single policy rule from a section map.
+priv fn remove_policy_in_map(mut tbl: std.SecureMap<str, Assertion>, ptype: str, rule: [str]) -> bool {
+    let Some(idx) = tbl.index_of_str_opt(ptype) else { return false }
+    let removed: bool = false
+    tbl.with_value_mut(idx) { mut ast =>
+        removed = ast.remove_policy(rule)
+    }
+    removed
+}
+
+/// Removes `rule` from `(sec, ptype)`, returning `true` if it was present.
+pub fn Model.remove_policy(mut m: Model, sec: str, ptype: str, rule: [str]) -> bool {
+    if sec == "p" {
+        remove_policy_in_map(mut m.p, ptype, rule)
+    } else if sec == "g" {
+        remove_policy_in_map(mut m.g, ptype, rule)
+    } else {
+        false
+    }
+}
+
+/// Atomically removes all `rules` from `(sec, ptype)`; returns `false` without modifying if any is missing.
+pub fn Model.remove_policies(mut m: Model, sec: str, ptype: str, rules: [Vec<str>]) -> bool {
+    let Some(ast) = Model.get_assertion_view(m, sec, ptype) else { return false }
+    for i in 0u64..rules.len {
+        if !ast.has_policy(rules[i].view_of()) {
+            return false
+        }
+    }
+    for i in 0u64..rules.len {
+        let _ = m.remove_policy(sec, ptype, rules[i].view_of())
+    }
+    true
+}
+
+/// Removes policies matching `field_values` starting at `field_index` inside a section map.
+priv fn remove_filtered_in_map(
+    mut tbl: std.SecureMap<str, Assertion>,
+    ptype: str,
+    field_index: u64,
+    field_values: [str],
+) -> (bool, Vec<Vec<str>>) {
+    if field_values.len == 0u64 {
+        return (false, Vec.new())
+    }
+    let Some(idx) = tbl.index_of_str_opt(ptype) else { return (false, Vec.new()) }
+    let removed: Vec<Vec<str>> = Vec.new()
+    let vals: [Assertion] = tbl.values_view_mut()
+    let kept: Vec<Vec<str>> = Vec.new()
+    for row in move std.mem.take(mut vals[idx].policy) {
+        if rule_matches_filter(row.view_of(), field_index, field_values) {
+            removed.push(move row)
+        } else {
+            kept.push(move row)
+        }
+    }
+    vals[idx].policy = move kept
+    if !removed.is_empty() {
+        vals[idx].rebuild_index()
+    }
+    let any_removed: bool = !removed.is_empty()
+    (any_removed, move removed)
+}
+
+/// Removes all policies in `(sec, ptype)` matching `field_values` starting at `field_index`.
+pub fn Model.remove_filtered_policy(
+    mut m: Model,
+    sec: str,
+    ptype: str,
+    field_index: u64,
+    field_values: [str],
+) -> (bool, Vec<Vec<str>>) {
+    if sec == "p" {
+        remove_filtered_in_map(mut m.p, ptype, field_index, field_values)
+    } else if sec == "g" {
+        remove_filtered_in_map(mut m.g, ptype, field_index, field_values)
+    } else {
+        (false, Vec.new())
+    }
+}
+
+/// Clears all `p*` and `g*` policies in the model.
+pub fn Model.clear_policy(mut m: Model) {
+    let pn: u64 = m.p.len()
+    for i in 0u64..pn {
+        m.p.with_value_mut(i) { mut ast => ast.clear_policy() }
+    }
+    let gn: u64 = m.g.len()
+    for i in 0u64..gn {
+        m.g.with_value_mut(i) { mut ast => ast.clear_policy() }
+    }
+}

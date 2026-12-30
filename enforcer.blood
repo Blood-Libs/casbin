@@ -1,0 +1,1355 @@
+/// Casbin Enforcer: pre-compiled matchers, borrow-first policy evaluation with
+/// early-exit effectors, priority/subject-priority ordering, multi-section contexts,
+/// cycle detection, and full Policy + RBAC Management APIs.
+namespace casbin
+
+/// Evaluation context selecting numbered model definitions (`r2`/`p2`/`e2`/`m2`, etc.).
+@derive(std.Eq, std.Show)
+pub struct EnforceContext {
+    pub r_type: str,
+    pub p_type: str,
+    pub e_type: str,
+    pub m_type: str,
+}
+
+/// Builds an `EnforceContext` using the given suffix (`""` for default `r`/`p`/`e`/`m`, `"2"` for `r2`/`p2`/`e2`/`m2`).
+pub fn EnforceContext.new(suffix: str) -> EnforceContext {
+    EnforceContext {
+        r_type: "r${suffix}",
+        p_type: "p${suffix}",
+        e_type: "e${suffix}",
+        m_type: "m${suffix}",
+    }
+}
+
+/// Internal per-rule evaluation outcome.
+@derive(Copy, std.Eq, std.Show)
+priv enum EffectKind {
+    Allow,
+    Indeterminate,
+    Deny,
+}
+
+/// Main Casbin authorization enforcer.
+pub struct Enforcer {
+    pub model: Model,
+    priv compiled_matchers: std.SecureMap<str, CompiledMatcher>,
+    priv compiled_effects: std.SecureMap<str, PolicyEffect>,
+    priv role_managers: std.SecureMap<str, RoleManager>,
+    priv custom_functions: std.SecureMap<str, CustomFn>,
+    pub enabled: bool,
+    pub auto_build_role_links: bool,
+}
+
+/// Extracts the numeric suffix of a key such as `"m2"` -> `"2"` or `"m"` -> `""`.
+priv fn key_suffix(key: str) -> str {
+    if key.len() <= 1u64 { "" } else { key[1u64..key.len()].clone() }
+}
+
+/// Helper to create a `Vec<str>` from a borrowed `[str]` slice.
+priv fn slice_to_vec_str(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len)
+    for i in 0u64..items.len {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+/// Creates a new `Enforcer` from an already-constructed `Model`.
+pub fn Enforcer.new(move model: Model) -> Enforcer fails { CasbinError } {
+    let e: Enforcer = Enforcer {
+        model: move model,
+        compiled_matchers: std.SecureMap.with_key(casbin_sip_key()),
+        compiled_effects: std.SecureMap.with_key(casbin_sip_key()),
+        role_managers: std.SecureMap.with_key(casbin_sip_key()),
+        custom_functions: std.SecureMap.with_key(casbin_sip_key()),
+        enabled: true,
+        auto_build_role_links: true,
+    }
+    e.init_role_managers()
+    e.recompile_all()?
+    e.sort_policies()
+    if e.auto_build_role_links {
+        e.build_role_links()
+    }
+    e
+}
+
+/// Creates an `Enforcer` from a PERM `.conf` model string and a CSV policy string.
+pub fn Enforcer.from_str(model_conf: str, policy_csv: str) -> Enforcer fails { CasbinError } {
+    let model: Model = Model.from_str(model_conf)?
+    load_policy_csv(mut model, policy_csv)?
+    Enforcer.new(move model)?
+}
+
+/// Creates an `Enforcer` from a `Model` and a `CsvAdapter`.
+pub fn Enforcer.from_adapter(move model: Model, adapter: CsvAdapter) -> Enforcer fails { CasbinError } {
+    adapter.load_policy(mut model)?
+    Enforcer.new(move model)?
+}
+
+/// Creates an `Enforcer` loading only policies matching `filter` from `policy_csv`.
+pub fn Enforcer.from_filtered_str(
+    model_conf: str,
+    policy_csv: str,
+    filter: PolicyFilter,
+) -> Enforcer fails { CasbinError } {
+    let model: Model = Model.from_str(model_conf)?
+    let _ = load_filtered_policy_csv(mut model, policy_csv, filter)?
+    Enforcer.new(move model)?
+}
+
+/// Initializes isolated `RoleManager` instances for every `g*` assertion in `e.model`.
+/// Automatically enables `key_match` domain matching when the default matcher contains
+/// `keyMatch(r.<dom>, p.<dom>)`, matching `casbin-rs`.
+priv fn Enforcer.init_role_managers(mut e: Enforcer) {
+    let auto_dom_keymatch: bool = detect_domain_keymatch(e.model)
+    let gkeys: [str] = e.model.g.keys_view()
+    let gvals: [Assertion] = e.model.g.values_view()
+    for i in 0u64..gkeys.len {
+        let gtype: view str = gkeys[i]
+        let tok_count: u64 = gvals[i].role_token_count
+        if !e.role_managers.contains_str(gtype) {
+            let rm: RoleManager = RoleManager.default()
+            if auto_dom_keymatch && tok_count > 2u64 {
+                rm.set_domain_matching_fn(.Some(key_match))
+            }
+            e.role_managers.insert(gtype.to_owned(), move rm)
+        }
+    }
+    if !e.role_managers.contains_str("g") {
+        e.role_managers.insert("g", RoleManager.default())
+    }
+}
+
+/// Checks whether the model's `m` matcher uses `keyMatch(r.<dom>, p.<dom>)`.
+priv fn detect_domain_keymatch(model: Model) -> bool {
+    let Some(r_ast) = model.r.get_view_str("r") else { return false }
+    let Some(p_ast) = model.p.get_view_str("p") else { return false }
+    let Some(m_ast) = model.m.get_view_str("m") else { return false }
+    if r_ast.field_names.len() < 2u64 || p_ast.field_names.len() < 2u64 {
+        return false
+    }
+    let rf: view str = r_ast.field_names[1u64]
+    let pf: view str = p_ast.field_names[1u64]
+    let dot_form: str = "keyMatch(r.${rf}, p.${pf})"
+    let esc_form: str = "keyMatch(r_${rf}, p_${pf})"
+    m_ast.value.contains(dot_form) || m_ast.value.contains(esc_form)
+}
+
+/// Compiles all `[matchers]` and `[policy_effect]` definitions once and caches them on `e`.
+pub fn Enforcer.recompile_all(mut e: Enforcer) fails { CasbinError } {
+    e.compiled_matchers.clear()
+    e.compiled_effects.clear()
+
+    // Pre-parse all policy effects.
+    let ekeys: Vec<str> = e.model.e.keys()
+    for i in 0u64..ekeys.len() {
+        let ekey: str = ekeys[i].clone()
+        let Some(east) = e.model.e.get_view_str(ekey) else { continue }
+        let eft: PolicyEffect = parse_policy_effect(east.value)?
+        e.compiled_effects.insert(move ekey, eft)
+    }
+
+    // Pre-compile all matchers against their corresponding `r*`/`p*` schemas.
+    let g_keys: Vec<str> = e.model.g.keys()
+    let mkeys: Vec<str> = e.model.m.keys()
+    for i in 0u64..mkeys.len() {
+        let mkey: str = mkeys[i].clone()
+        let suffix: str = key_suffix(mkey)
+        let rkey: str = "r${suffix}"
+        let pkey: str = "p${suffix}"
+        let Some(mast) = e.model.m.get_view_str(mkey) else { continue }
+        let r_ast_opt: Option<view Assertion> = match e.model.r.get_view_str(rkey) {
+            .Some(a) => .Some(a),
+            .None => e.model.r.get_view_str("r"),
+        }
+        let p_ast_opt: Option<view Assertion> = match e.model.p.get_view_str(pkey) {
+            .Some(a) => .Some(a),
+            .None => e.model.p.get_view_str("p"),
+        }
+        let Some(r_ast) = r_ast_opt else {
+            fail CasbinError.ModelError { section: "r", message: "missing request definition '${rkey}'" }
+        }
+        let Some(p_ast) = p_ast_opt else {
+            fail CasbinError.ModelError { section: "p", message: "missing policy definition '${pkey}'" }
+        }
+        let compiled: CompiledMatcher = compile_matcher(mast.value, r_ast, p_ast, g_keys.view_of())?
+        e.compiled_matchers.insert(move mkey, move compiled)
+    }
+}
+
+/// Rebuilds all `RoleManager` graphs from the `g*` grouping policies in `e.model`.
+pub fn Enforcer.build_role_links(mut e: Enforcer) {
+    e.init_role_managers()
+    let rm_len: u64 = e.role_managers.len()
+    for i in 0u64..rm_len {
+        let rms: [RoleManager] = e.role_managers.values_view_mut()
+        rms[i].clear()
+    }
+
+    let gkeys: Vec<str> = e.model.g.keys()
+    for i in 0u64..gkeys.len() {
+        let gkey: str = gkeys[i].clone()
+        let Some(rm_idx) = e.role_managers.index_of_str_opt(gkey) else { continue }
+        let Some(g_ast) = e.model.g.get_view_str(gkey) else { continue }
+        let count: u64 = g_ast.role_token_count
+        let rows: Vec<Vec<str>> = g_ast.policy.clone()
+        let rms: [RoleManager] = e.role_managers.values_view_mut()
+        for r in 0u64..rows.len() {
+            let rule: [str] = rows[r].view_of()
+            if rule.len < 2u64 { continue }
+            if count > 2u64 && rule.len >= 3u64 {
+                rms[rm_idx].add_link(rule[0u64], rule[1u64], .Some(rule[2u64].clone()))
+            } else {
+                rms[rm_idx].add_link(rule[0u64], rule[1u64], .None)
+            }
+        }
+    }
+}
+
+/// Checks whether a policy assertion `ptype` uses `subjectPriority(p.eft) || deny`.
+priv fn Enforcer.uses_subject_priority(e: Enforcer, ptype: str) -> bool {
+    let suffix: str = key_suffix(ptype)
+    let ekey: str = "e${suffix}"
+    match e.compiled_effects.get_cloned_str(ekey) {
+        .Some(eft) => eft is .SubjectPriority,
+        .None => match e.compiled_effects.get_cloned_str("e") {
+            .Some(eft) => eft is .SubjectPriority,
+            .None => false,
+        },
+    }
+}
+
+/// Computes subject hierarchy depth levels for `subjectPriority(p.eft) || deny`
+/// (cycle-safe, matching `casbin-rs::subject_hierarchy`).
+/// Higher depth means more specific subject (e.g., user `alice` > role `admin`), so
+/// policies are sorted by descending level.
+priv fn compute_subject_hierarchy(g_policies: [Vec<str>]) -> std.SecureMap<str, u64> {
+    let levels: std.SecureMap<str, u64> = std.SecureMap.with_key(casbin_sip_key())
+    if g_policies.len == 0u64 { return levels }
+
+    // Intern `(domain, name)` keys as dense `u32` IDs.
+    let node_keys: Vec<str> = Vec.new()
+    let key_to_id: std.SecureMap<str, u32> = std.SecureMap.with_key(casbin_sip_key())
+    let children: Vec<Vec<u32>> = Vec.new()
+    let is_child: Vec<u8> = Vec.new()
+    let parent_order: Vec<u32> = Vec.new()
+
+    for i in 0u64..g_policies.len {
+        let rule: [str] = g_policies[i].view_of()
+        if rule.len < 2u64 { continue }
+        let dom: view str = if rule.len >= 3u64 { rule[2u64] } else { "" }
+        let child_key: str = "${dom}\u{0000}${rule[0u64]}"
+        let parent_key: str = "${dom}\u{0000}${rule[1u64]}"
+
+        let cid: u32 = match key_to_id.get_cloned_str(child_key) {
+            .Some(id) => id,
+            .None => {
+                let id: u32 = node_keys.len().to_u32()
+                node_keys.push(child_key.clone())
+                key_to_id.insert(move child_key, id)
+                children.push(Vec.new())
+                is_child.push(0u8)
+                id
+            },
+        }
+        let pid: u32 = match key_to_id.get_cloned_str(parent_key) {
+            .Some(id) => id,
+            .None => {
+                let id: u32 = node_keys.len().to_u32()
+                node_keys.push(parent_key.clone())
+                key_to_id.insert(move parent_key, id)
+                children.push(Vec.new())
+                is_child.push(0u8)
+                id
+            },
+        }
+        children[pid.to_u64()].push(cid)
+        is_child[cid.to_u64()] = 1u8
+        parent_order.push(pid)
+    }
+
+    let n: u64 = node_keys.len()
+    if n == 0u64 { return levels }
+
+    // Find roots: parents that are never children (deduplicated preserving order).
+    let seen_root: Vec<u8> = Vec.filled(n, 0u8)
+    let roots: Vec<u32> = Vec.new()
+    for i in 0u64..parent_order.len() {
+        let p: u32 = parent_order[i]
+        let pu: u64 = p.to_u64()
+        if is_child[pu] == 0u8 && seen_root[pu] == 0u8 {
+            seen_root[pu] = 1u8
+            roots.push(p)
+        }
+    }
+
+    // For each root, compute topological post-order while breaking back-edges,
+    // then propagate longest path depths.
+    let node_level: Vec<u64> = Vec.filled(n, 0u64)
+    let has_level: Vec<u8> = Vec.filled(n, 0u8)
+
+    for r_idx in 0u64..roots.len() {
+        let root: u32 = roots[r_idx]
+        let state: Vec<u8> = Vec.filled(n, 0u8) // 0=new, 1=on_path, 2=done
+        let post_order: Vec<u32> = Vec.new()
+        let back_src: Vec<u32> = Vec.new()
+        let back_dst: Vec<u32> = Vec.new()
+        let stack_n: Vec<u32> = Vec.new()
+        let stack_i: Vec<u64> = Vec.new()
+
+        state[root.to_u64()] = 1u8
+        stack_n.push(root)
+        stack_i.push(0u64)
+
+        while !stack_n.is_empty() {
+            let top: u64 = stack_n.len() - 1u64
+            let u: u32 = stack_n[top]
+            let ci: u64 = stack_i[top]
+            let ch_len: u64 = children[u.to_u64()].len()
+            if ci >= ch_len {
+                let _ = stack_n.pop() ?? 0u32
+                let _ = stack_i.pop() ?? 0u64
+                state[u.to_u64()] = 2u8
+                post_order.push(u)
+                continue
+            }
+            stack_i[top] = ci + 1u64
+            let v: u32 = children[u.to_u64()][ci]
+            let vst: u8 = state[v.to_u64()]
+            if vst == 1u8 {
+                back_src.push(u)
+                back_dst.push(v)
+            } else if vst == 0u8 {
+                state[v.to_u64()] = 1u8
+                stack_n.push(v)
+                stack_i.push(0u64)
+            }
+        }
+
+        let depths: Vec<u64> = Vec.filled(n, 0u64)
+        let k: u64 = post_order.len()
+        while k > 0u64 {
+            k -= 1u64
+            let u: u32 = post_order[k]
+            let u_depth: u64 = depths[u.to_u64()]
+            let ch_len: u64 = children[u.to_u64()].len()
+            for j in 0u64..ch_len {
+                let v: u32 = children[u.to_u64()][j]
+                let is_back: bool = for b in 0u64..back_src.len() {
+                    if back_src[b] == u && back_dst[b] == v { break true }
+                } else {
+                    false
+                }
+                if !is_back {
+                    let cand: u64 = u_depth + 1u64
+                    if cand > depths[v.to_u64()] {
+                        depths[v.to_u64()] = cand
+                    }
+                }
+            }
+            node_level[u.to_u64()] = u_depth
+            has_level[u.to_u64()] = 1u8
+        }
+    }
+
+    // Any node that is a child inside a pure cycle (no root) defaults to level 1.
+    for i in 0u64..n {
+        if has_level[i] == 0u8 && is_child[i] == 1u8 {
+            node_level[i] = 1u64
+            has_level[i] = 1u8
+        }
+        if has_level[i] == 1u8 {
+            levels.insert(node_keys[i].clone(), node_level[i])
+        }
+    }
+    levels
+}
+
+/// Indexed sort key for stable priority ordering.
+@derive(Copy)
+priv struct SortEntry {
+    priv primary: i64,
+    priv has_primary: bool,
+    priv orig_idx: u64,
+}
+
+/// Sorts policies in `p*` assertions according to `subjectPriority` and/or explicit `priority` column.
+priv fn Enforcer.sort_policies(mut e: Enforcer) {
+    let any_subj_prio: bool = false
+    let pkeys: Vec<str> = e.model.p.keys()
+    for i in 0u64..pkeys.len() {
+        if e.uses_subject_priority(pkeys[i]) {
+            any_subj_prio = true
+            break
+        }
+    }
+
+    let hierarchy: Option<std.SecureMap<str, u64>> = if any_subj_prio {
+        match e.model.g.get_view_str("g") {
+            .Some(g_ast) => .Some(compute_subject_hierarchy(g_ast.policy.view_of())),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    for i in 0u64..pkeys.len() {
+        let ptype: str = pkeys[i].clone()
+        let use_sp: bool = e.uses_subject_priority(ptype)
+        let Some(p_idx) = e.model.p.index_of_str_opt(ptype) else { continue }
+        let pvals: [Assertion] = e.model.p.values_view_mut()
+        let prio_col: Option<u64> = pvals[p_idx].priority_index
+        let dom_col: Option<u64> = pvals[p_idx].dom_index
+
+        if !use_sp && prio_col.is_none() {
+            continue
+        }
+
+        // First apply subject priority (descending hierarchy level), if enabled.
+        if use_sp {
+            if hierarchy is .Some(hmap) {
+                let n: u64 = pvals[p_idx].policy.len()
+                if n > 1u64 {
+                    let entries: Vec<SortEntry> = Vec.with_capacity(n)
+                    for r in 0u64..n {
+                        let row: [str] = pvals[p_idx].policy[r].view_of()
+                        let dom: view str = match dom_col {
+                            .Some(di) if di < row.len => row[di],
+                            _ => "",
+                        }
+                        let sub: view str = if row.len > 0u64 { row[0u64] } else { "" }
+                        let key: str = "${dom}\u{0000}${sub}"
+                        let lvl: u64 = hmap.get_cloned_str(key) ?? 0u64
+                        entries.push(SortEntry {
+                            primary: 0 - lvl.to_i64(),
+                            has_primary: true,
+                            orig_idx: r,
+                        })
+                    }
+                    entries.sort_by { a, b =>
+                        let c: Ordering = a.primary.cmp(b.primary)
+                        if c is .Equal { a.orig_idx.cmp(b.orig_idx) } else { c }
+                    }
+                    let old_pol: Vec<Vec<str>> = std.mem.take(mut pvals[p_idx].policy)
+                    let reordered: Vec<Vec<str>> = Vec.with_capacity(n)
+                    for k in 0u64..n {
+                        reordered.push(old_pol[entries[k].orig_idx].clone())
+                    }
+                    pvals[p_idx].set_policies(move reordered)
+                }
+            }
+        }
+
+        // Next apply explicit integer `priority` column (ascending), if defined.
+        if prio_col is .Some(pi) {
+            let n: u64 = pvals[p_idx].policy.len()
+            if n > 1u64 {
+                let entries: Vec<SortEntry> = Vec.with_capacity(n)
+                for r in 0u64..n {
+                    let row: [str] = pvals[p_idx].policy[r].view_of()
+                    let parsed: Option<i64> = if pi < row.len {
+                        try { .Some(std.num.parse_i64(row[pi])?) } catch { std.Malformed {} | std.Overflow {} => .None }
+                    } else {
+                        .None
+                    }
+                    match parsed {
+                        .Some(pv) => entries.push(SortEntry { primary: pv, has_primary: true, orig_idx: r }),
+                        .None => entries.push(SortEntry { primary: 0, has_primary: false, orig_idx: r }),
+                    }
+                }
+                entries.sort_by { a, b =>
+                    // Matches Rust `Option<i64>` ordering: `None` before `Some(x)`, then ascending `x`.
+                    match (a.has_primary, b.has_primary) {
+                        (false, true) => Ordering.Less,
+                        (true, false) => Ordering.Greater,
+                        (false, false) => a.orig_idx.cmp(b.orig_idx),
+                        (true, true) => {
+                            let c: Ordering = a.primary.cmp(b.primary)
+                            if c is .Equal { a.orig_idx.cmp(b.orig_idx) } else { c }
+                        },
+                    }
+                }
+                let old_pol: Vec<Vec<str>> = std.mem.take(mut pvals[p_idx].policy)
+                let reordered: Vec<Vec<str>> = Vec.with_capacity(n)
+                for k in 0u64..n {
+                    reordered.push(old_pol[entries[k].orig_idx].clone())
+                }
+                pvals[p_idx].set_policies(move reordered)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Core Enforcement Engine (Borrow-First Scan + Immediate Early-Exit)
+// ============================================================================
+
+/// Evaluates `compiled` over `p_ast`'s policies with early-exit according to `effect`.
+priv fn enforce_loop(
+    compiled: CompiledMatcher,
+    effect: PolicyEffect,
+    r_ast: Assertion,
+    p_ast: Assertion,
+    req: ReqView,
+    req_len: u64,
+    rms: std.SecureMap<str, RoleManager>,
+    custom_fns: std.SecureMap<str, CustomFn>,
+    collect_explain: bool,
+) -> (bool, Vec<Vec<str>>) fails { CasbinError } {
+    let expected_r: u64 = r_ast.field_names.len()
+    if expected_r != req_len {
+        fail CasbinError.RequestError { expected: expected_r, actual: req_len }
+    }
+
+    let empty_pol: Vec<str> = Vec.new()
+    let pol_count: u64 = p_ast.policy.len()
+
+    // Empty policy set: evaluate matcher once with policy fields bound to Null.
+    if pol_count == 0u64 {
+        let matched: bool = eval_bool_node(
+            compiled,
+            compiled.root,
+            req,
+            empty_pol.view_of(),
+            false,
+            rms,
+            custom_fns,
+            0u64,
+        )?
+        let res: bool = match effect {
+            .DenyOverride => true,
+            _ => matched,
+        }
+        return (res, Vec.new())
+    }
+
+    let expected_p: u64 = p_ast.field_names.len()
+    let eft_idx: Option<u64> = p_ast.eft_index
+    let res: bool = match effect {
+        .DenyOverride => true,
+        _ => false,
+    }
+    let explained: Vec<Vec<str>> = Vec.new()
+
+    for i in 0u64..pol_count {
+        // Borrow policy row directly — zero clones during the policy scan!
+        let row: [str] = p_ast.policy[i].view_of()
+        if row.len != expected_p {
+            fail CasbinError.PolicyError {
+                message: "policy length mismatch: expected ${expected_p}, got ${row.len}",
+            }
+        }
+        let matched: bool = eval_bool_node(
+            compiled,
+            compiled.root,
+            req,
+            row,
+            true,
+            rms,
+            custom_fns,
+            0u64,
+        )?
+
+        let kind: EffectKind = if !matched {
+            EffectKind.Indeterminate
+        } else {
+            match eft_idx {
+                .Some(ei) => {
+                    let eft_val: view str = row[ei]
+                    if eft_val == "deny" {
+                        EffectKind.Deny
+                    } else if eft_val == "allow" {
+                        EffectKind.Allow
+                    } else {
+                        EffectKind.Indeterminate
+                    }
+                },
+                .None => EffectKind.Allow,
+            }
+        }
+
+        match effect {
+            .AllowOverride => {
+                if kind is .Allow {
+                    if collect_explain { explained.push(slice_to_vec_str(row)) }
+                    return (true, move explained)
+                }
+            },
+            .DenyOverride => {
+                if kind is .Deny {
+                    if collect_explain { explained.push(slice_to_vec_str(row)) }
+                    return (false, move explained)
+                }
+            },
+            .AllowAndDeny => {
+                if kind is .Allow {
+                    res = true
+                    if collect_explain { explained.push(slice_to_vec_str(row)) }
+                } else if kind is .Deny {
+                    if collect_explain {
+                        explained.clear()
+                        explained.push(slice_to_vec_str(row))
+                    }
+                    return (false, move explained)
+                }
+            },
+            .Priority | .SubjectPriority => {
+                if kind is .Allow {
+                    if collect_explain { explained.push(slice_to_vec_str(row)) }
+                    return (true, move explained)
+                } else if kind is .Deny {
+                    if collect_explain { explained.push(slice_to_vec_str(row)) }
+                    return (false, move explained)
+                }
+            },
+        }
+    }
+
+    (res, move explained)
+}
+
+/// Core internal enforcement dispatch for an arbitrary `EnforceContext` and optional custom matcher.
+priv fn Enforcer.enforce_internal(
+    e: Enforcer,
+    ctx: EnforceContext,
+    req: ReqView,
+    req_len: u64,
+    override_matcher: Option<str>,
+    collect_explain: bool,
+) -> (bool, Vec<Vec<str>>) fails { CasbinError } {
+    if !e.enabled {
+        return (true, Vec.new())
+    }
+    let Some(r_ast) = e.model.r.get_view_str(ctx.r_type) else {
+        fail CasbinError.ModelError { section: "r", message: "missing request definition '${ctx.r_type}'" }
+    }
+    let Some(p_ast) = e.model.p.get_view_str(ctx.p_type) else {
+        fail CasbinError.ModelError { section: "p", message: "missing policy definition '${ctx.p_type}'" }
+    }
+    let Some(effect) = e.compiled_effects.get_cloned_str(ctx.e_type) else {
+        fail CasbinError.ModelError { section: "e", message: "missing policy effect '${ctx.e_type}'" }
+    }
+
+    match override_matcher {
+        .Some(m_str) => {
+            let g_keys: [str] = e.model.g.keys_view()
+            let adhoc: CompiledMatcher = compile_matcher(m_str, r_ast, p_ast, g_keys)?
+            enforce_loop(adhoc, effect, r_ast, p_ast, req, req_len, e.role_managers, e.custom_functions, collect_explain)?
+        },
+        .None => {
+            let Some(m_ast) = e.model.m.get_view_str(ctx.m_type) else {
+                fail CasbinError.ModelError { section: "m", message: "missing matcher '${ctx.m_type}'" }
+            }
+            // Use the pre-compiled matcher if it matches the model's current matcher text;
+            // recompile on the fly only if the caller mutated `e.model` directly.
+            match e.compiled_matchers.get_view_str(ctx.m_type) {
+                .Some(cm) if cm.source == m_ast.value => {
+                    enforce_loop(cm, effect, r_ast, p_ast, req, req_len, e.role_managers, e.custom_functions, collect_explain)?
+                },
+                _ => {
+                    let g_keys: [str] = e.model.g.keys_view()
+                    let adhoc: CompiledMatcher = compile_matcher(m_ast.value, r_ast, p_ast, g_keys)?
+                    enforce_loop(adhoc, effect, r_ast, p_ast, req, req_len, e.role_managers, e.custom_functions, collect_explain)?
+                },
+            }
+        },
+    }
+}
+
+/// Decides whether string request `req` (e.g. `["alice", "data1", "read"]`) is allowed.
+pub fn Enforcer.enforce(e: Enforcer, req: [str]) -> bool fails { CasbinError } {
+    let ctx: EnforceContext = EnforceContext.new("")
+    let pair: (bool, Vec<Vec<str>>) = e.enforce_internal(ctx, ReqView.Strs { items: req }, req.len, .None, false)?
+    pair.0
+}
+
+/// Decides whether ABAC/dynamic `Value` request `req` is allowed.
+pub fn Enforcer.enforce_values(e: Enforcer, req: [Value]) -> bool fails { CasbinError } {
+    let ctx: EnforceContext = EnforceContext.new("")
+    let pair: (bool, Vec<Vec<str>>) = e.enforce_internal(ctx, ReqView.Vals { items: req }, req.len, .None, false)?
+    pair.0
+}
+
+/// Enforces `req` and returns `(allowed, explaining_rule)` (empty `Vec<str>` if no rule matched).
+pub fn Enforcer.enforce_ex(e: Enforcer, req: [str]) -> (bool, Vec<str>) fails { CasbinError } {
+    let ctx: EnforceContext = EnforceContext.new("")
+    let pair: (bool, Vec<Vec<str>>) = e.enforce_internal(ctx, ReqView.Strs { items: req }, req.len, .None, true)?
+    let rule: Vec<str> = if pair.1.is_empty() { Vec.new() } else { pair.1[0u64].clone() }
+    (pair.0, move rule)
+}
+
+/// Enforces `req` and returns `(allowed, all_explaining_rules)` (useful under `AllowAndDeny`).
+pub fn Enforcer.enforce_ex_all(e: Enforcer, req: [str]) -> (bool, Vec<Vec<str>>) fails { CasbinError } {
+    let ctx: EnforceContext = EnforceContext.new("")
+    e.enforce_internal(ctx, ReqView.Strs { items: req }, req.len, .None, true)?
+}
+
+/// Enforces ABAC `Value` request `req` and returns `(allowed, explaining_rule)`.
+pub fn Enforcer.enforce_ex_values(e: Enforcer, req: [Value]) -> (bool, Vec<str>) fails { CasbinError } {
+    let ctx: EnforceContext = EnforceContext.new("")
+    let pair: (bool, Vec<Vec<str>>) = e.enforce_internal(ctx, ReqView.Vals { items: req }, req.len, .None, true)?
+    let rule: Vec<str> = if pair.1.is_empty() { Vec.new() } else { pair.1[0u64].clone() }
+    (pair.0, move rule)
+}
+
+/// Enforces a batch of string requests, returning a parallel `Vec<bool>`.
+pub fn Enforcer.batch_enforce(e: Enforcer, reqs: [Vec<str>]) -> Vec<bool> fails { CasbinError } {
+    let out: Vec<bool> = Vec.with_capacity(reqs.len)
+    for i in 0u64..reqs.len {
+        out.push(e.enforce(reqs[i].view_of())?)
+    }
+    out
+}
+
+/// Enforces a batch of ABAC `Value` requests, returning a parallel `Vec<bool>`.
+pub fn Enforcer.batch_enforce_values(e: Enforcer, reqs: [Vec<Value>]) -> Vec<bool> fails { CasbinError } {
+    let out: Vec<bool> = Vec.with_capacity(reqs.len)
+    for i in 0u64..reqs.len {
+        out.push(e.enforce_values(reqs[i].view_of())?)
+    }
+    out
+}
+
+/// Enforces `req` using a custom one-off matcher expression string instead of `[matchers]`.
+pub fn Enforcer.enforce_with_matcher(e: Enforcer, matcher: str, req: [str]) -> bool fails { CasbinError } {
+    let ctx: EnforceContext = EnforceContext.new("")
+    let pair: (bool, Vec<Vec<str>>) = e.enforce_internal(
+        ctx,
+        ReqView.Strs { items: req },
+        req.len,
+        .Some(matcher.clone()),
+        false,
+    )?
+    pair.0
+}
+
+/// Enforces ABAC `Value` request `req` using a custom one-off matcher expression string.
+pub fn Enforcer.enforce_with_matcher_values(e: Enforcer, matcher: str, req: [Value]) -> bool fails { CasbinError } {
+    let ctx: EnforceContext = EnforceContext.new("")
+    let pair: (bool, Vec<Vec<str>>) = e.enforce_internal(
+        ctx,
+        ReqView.Vals { items: req },
+        req.len,
+        .Some(matcher.clone()),
+        false,
+    )?
+    pair.0
+}
+
+/// Enforces `req` using a multi-section `EnforceContext` (e.g. `EnforceContext.new("2")`).
+pub fn Enforcer.enforce_with_context(e: Enforcer, ctx: EnforceContext, req: [str]) -> bool fails { CasbinError } {
+    let pair: (bool, Vec<Vec<str>>) = e.enforce_internal(ctx, ReqView.Strs { items: req }, req.len, .None, false)?
+    pair.0
+}
+
+/// Enforces ABAC `Value` request `req` using a multi-section `EnforceContext`.
+pub fn Enforcer.enforce_with_context_values(e: Enforcer, ctx: EnforceContext, req: [Value]) -> bool fails { CasbinError } {
+    let pair: (bool, Vec<Vec<str>>) = e.enforce_internal(ctx, ReqView.Vals { items: req }, req.len, .None, false)?
+    pair.0
+}
+
+/// Enforces `req` with `ctx` and returns `(allowed, explaining_rule)`.
+pub fn Enforcer.enforce_ex_with_context(e: Enforcer, ctx: EnforceContext, req: [str]) -> (bool, Vec<str>) fails { CasbinError } {
+    let pair: (bool, Vec<Vec<str>>) = e.enforce_internal(ctx, ReqView.Strs { items: req }, req.len, .None, true)?
+    let rule: Vec<str> = if pair.1.is_empty() { Vec.new() } else { pair.1[0u64].clone() }
+    (pair.0, move rule)
+}
+
+// ============================================================================
+// Configuration, Custom Functions, Pattern Matching, and Cycle Detection
+// ============================================================================
+
+/// Enables or disables enforcement (when disabled, `enforce` always allows).
+pub fn Enforcer.enable_enforce(mut e: Enforcer, enable: bool) {
+    e.enabled = enable
+}
+
+/// Enables or disables automatic rebuilding of role links on grouping mutations.
+pub fn Enforcer.enable_auto_build_role_links(mut e: Enforcer, enable: bool) {
+    e.auto_build_role_links = enable
+}
+
+/// Registers an infallible custom matcher function by `name`.
+pub fn Enforcer.add_function(mut e: Enforcer, name: str, func: fn([Value]) -> Value) {
+    e.custom_functions.insert(name.clone(), CustomFn.Pure { func })
+}
+
+/// Registers a fallible custom matcher function by `name`.
+pub fn Enforcer.add_fallible_function(mut e: Enforcer, name: str, func: fn([Value]) -> Result<Value, CasbinError>) {
+    e.custom_functions.insert(name.clone(), CustomFn.Fallible { func })
+}
+
+/// Sets role and/or domain pattern matching functions on role manager `ptype` (e.g. `"g"` or `"g2"`).
+pub fn Enforcer.set_matching_fn(
+    mut e: Enforcer,
+    ptype: str,
+    role_fn: Option<fn(str, str) -> bool>,
+    domain_fn: Option<fn(str, str) -> bool>,
+) {
+    if !e.role_managers.contains_str(ptype) {
+        e.role_managers.insert(ptype.clone(), RoleManager.default())
+    }
+    if e.role_managers.index_of_str_opt(ptype) is .Some(idx) {
+        let rms: [RoleManager] = e.role_managers.values_view_mut()
+        rms[idx].set_matching_fn(role_fn, domain_fn)
+    }
+}
+
+/// Sets the role pattern matching function on `ptype` (e.g. `key_match2` on `"g2"`).
+pub fn Enforcer.set_role_matching_fn(mut e: Enforcer, ptype: str, role_fn: Option<fn(str, str) -> bool>) {
+    if !e.role_managers.contains_str(ptype) {
+        e.role_managers.insert(ptype.clone(), RoleManager.default())
+    }
+    if e.role_managers.index_of_str_opt(ptype) is .Some(idx) {
+        let rms: [RoleManager] = e.role_managers.values_view_mut()
+        rms[idx].set_role_matching_fn(role_fn)
+    }
+}
+
+/// Sets the domain pattern matching function on `ptype` (e.g. `key_match` or `wildcard_match` on `"g"`).
+pub fn Enforcer.set_domain_matching_fn(mut e: Enforcer, ptype: str, domain_fn: Option<fn(str, str) -> bool>) {
+    if !e.role_managers.contains_str(ptype) {
+        e.role_managers.insert(ptype.clone(), RoleManager.default())
+    }
+    if e.role_managers.index_of_str_opt(ptype) is .Some(idx) {
+        let rms: [RoleManager] = e.role_managers.values_view_mut()
+        rms[idx].set_domain_matching_fn(domain_fn)
+    }
+}
+
+/// Borrows the `RoleManager` for `ptype` (`"g"`, `"g2"`, ...).
+pub fn Enforcer.get_role_manager_view(e: Enforcer, ptype: str) -> Option<view RoleManager> {
+    e.role_managers.get_view_str(ptype)
+}
+
+/// Checks for role inheritance cycles on all non-domain `g*` definitions, failing with
+/// `CasbinError.CycleDetected { cycle }` on the first cycle found.
+pub fn Enforcer.detect_cycles(e: Enforcer) fails { CasbinError } {
+    let gkeys: [str] = e.model.g.keys_view()
+    let gvals: [Assertion] = e.model.g.values_view()
+    for i in 0u64..gkeys.len {
+        if gvals[i].role_token_count > 2u64 { continue }
+        let Some(rm) = e.role_managers.get_view_str(gkeys[i]) else { continue }
+        if rm.detect_cycle() is .Some(cycle) {
+            fail CasbinError.CycleDetected { cycle: move cycle }
+        }
+    }
+}
+
+/// Checks a specific `g*` role manager for cycles and returns `.Some("a -> b -> a")` if found.
+pub fn Enforcer.detect_cycle_for(e: Enforcer, ptype: str) -> Option<str> {
+    let Some(rm) = e.role_managers.get_view_str(ptype) else { return .None }
+    rm.detect_cycle()
+}
+
+// ============================================================================
+// Policy & Grouping Management API
+// ============================================================================
+
+/// Helper: applies a single grouping link to the matching `RoleManager`.
+priv fn Enforcer.sync_add_role_link(mut e: Enforcer, ptype: str, rule: [str]) {
+    if !e.auto_build_role_links || rule.len < 2u64 { return }
+    let Some(g_ast) = e.model.g.get_view_str(ptype) else { return }
+    let count: u64 = g_ast.role_token_count
+    let Some(idx) = e.role_managers.index_of_str_opt(ptype) else { return }
+    let rms: [RoleManager] = e.role_managers.values_view_mut()
+    if count > 2u64 && rule.len >= 3u64 {
+        rms[idx].add_link(rule[0u64], rule[1u64], .Some(rule[2u64].clone()))
+    } else {
+        rms[idx].add_link(rule[0u64], rule[1u64], .None)
+    }
+}
+
+/// Helper: deletes a single grouping link from the matching `RoleManager`.
+priv fn Enforcer.sync_delete_role_link(mut e: Enforcer, ptype: str, rule: [str]) {
+    if !e.auto_build_role_links || rule.len < 2u64 { return }
+    let Some(g_ast) = e.model.g.get_view_str(ptype) else { return }
+    let count: u64 = g_ast.role_token_count
+    let Some(idx) = e.role_managers.index_of_str_opt(ptype) else { return }
+    let rms: [RoleManager] = e.role_managers.values_view_mut()
+    if count > 2u64 && rule.len >= 3u64 {
+        let _ = rms[idx].delete_link_if_exists(rule[0u64], rule[1u64], .Some(rule[2u64].clone()))
+    } else {
+        let _ = rms[idx].delete_link_if_exists(rule[0u64], rule[1u64], .None)
+    }
+}
+
+pub fn Enforcer.add_policy(mut e: Enforcer, rule: [str]) -> bool {
+    e.add_named_policy("p", rule)
+}
+
+pub fn Enforcer.add_named_policy(mut e: Enforcer, ptype: str, rule: [str]) -> bool {
+    let added: bool = e.model.add_policy("p", ptype, slice_to_vec_str(rule))
+    if added {
+        e.sort_policies()
+    }
+    added
+}
+
+pub fn Enforcer.add_policies(mut e: Enforcer, move rules: Vec<Vec<str>>) -> bool {
+    e.add_named_policies("p", move rules)
+}
+
+pub fn Enforcer.add_named_policies(mut e: Enforcer, ptype: str, move rules: Vec<Vec<str>>) -> bool {
+    let added: bool = e.model.add_policies("p", ptype, move rules)
+    if added {
+        e.sort_policies()
+    }
+    added
+}
+
+pub fn Enforcer.remove_policy(mut e: Enforcer, rule: [str]) -> bool {
+    e.remove_named_policy("p", rule)
+}
+
+pub fn Enforcer.remove_named_policy(mut e: Enforcer, ptype: str, rule: [str]) -> bool {
+    e.model.remove_policy("p", ptype, rule)
+}
+
+pub fn Enforcer.remove_policies(mut e: Enforcer, rules: [Vec<str>]) -> bool {
+    e.remove_named_policies("p", rules)
+}
+
+pub fn Enforcer.remove_named_policies(mut e: Enforcer, ptype: str, rules: [Vec<str>]) -> bool {
+    e.model.remove_policies("p", ptype, rules)
+}
+
+pub fn Enforcer.remove_filtered_policy(mut e: Enforcer, field_index: u64, field_values: [str]) -> bool {
+    e.remove_filtered_named_policy("p", field_index, field_values)
+}
+
+pub fn Enforcer.remove_filtered_named_policy(
+    mut e: Enforcer,
+    ptype: str,
+    field_index: u64,
+    field_values: [str],
+) -> bool {
+    let pair: (bool, Vec<Vec<str>>) = e.model.remove_filtered_policy("p", ptype, field_index, field_values)
+    pair.0
+}
+
+pub fn Enforcer.has_policy(e: Enforcer, rule: [str]) -> bool {
+    e.model.has_policy("p", "p", rule)
+}
+
+pub fn Enforcer.has_named_policy(e: Enforcer, ptype: str, rule: [str]) -> bool {
+    e.model.has_policy("p", ptype, rule)
+}
+
+pub fn Enforcer.get_policy(e: Enforcer) -> Vec<Vec<str>> {
+    e.model.get_policy("p", "p")
+}
+
+pub fn Enforcer.get_named_policy(e: Enforcer, ptype: str) -> Vec<Vec<str>> {
+    e.model.get_policy("p", ptype)
+}
+
+pub fn Enforcer.get_filtered_policy(e: Enforcer, field_index: u64, field_values: [str]) -> Vec<Vec<str>> {
+    e.model.get_filtered_policy("p", "p", field_index, field_values)
+}
+
+pub fn Enforcer.get_filtered_named_policy(
+    e: Enforcer,
+    ptype: str,
+    field_index: u64,
+    field_values: [str],
+) -> Vec<Vec<str>> {
+    e.model.get_filtered_policy("p", ptype, field_index, field_values)
+}
+
+pub fn Enforcer.add_grouping_policy(mut e: Enforcer, rule: [str]) -> bool {
+    e.add_named_grouping_policy("g", rule)
+}
+
+pub fn Enforcer.add_named_grouping_policy(mut e: Enforcer, ptype: str, rule: [str]) -> bool {
+    let added: bool = e.model.add_policy("g", ptype, slice_to_vec_str(rule))
+    if added {
+        e.sync_add_role_link(ptype, rule)
+        e.sort_policies()
+    }
+    added
+}
+
+pub fn Enforcer.add_grouping_policies(mut e: Enforcer, move rules: Vec<Vec<str>>) -> bool {
+    e.add_named_grouping_policies("g", move rules)
+}
+
+pub fn Enforcer.add_named_grouping_policies(mut e: Enforcer, ptype: str, move rules: Vec<Vec<str>>) -> bool {
+    let copy: Vec<Vec<str>> = rules.clone()
+    let added: bool = e.model.add_policies("g", ptype, move rules)
+    if added {
+        for i in 0u64..copy.len() {
+            e.sync_add_role_link(ptype, copy[i].view_of())
+        }
+        e.sort_policies()
+    }
+    added
+}
+
+pub fn Enforcer.remove_grouping_policy(mut e: Enforcer, rule: [str]) -> bool {
+    e.remove_named_grouping_policy("g", rule)
+}
+
+pub fn Enforcer.remove_named_grouping_policy(mut e: Enforcer, ptype: str, rule: [str]) -> bool {
+    let removed: bool = e.model.remove_policy("g", ptype, rule)
+    if removed {
+        e.sync_delete_role_link(ptype, rule)
+        e.sort_policies()
+    }
+    removed
+}
+
+pub fn Enforcer.remove_filtered_grouping_policy(mut e: Enforcer, field_index: u64, field_values: [str]) -> bool {
+    e.remove_filtered_named_grouping_policy("g", field_index, field_values)
+}
+
+pub fn Enforcer.remove_filtered_named_grouping_policy(
+    mut e: Enforcer,
+    ptype: str,
+    field_index: u64,
+    field_values: [str],
+) -> bool {
+    let pair: (bool, Vec<Vec<str>>) = e.model.remove_filtered_policy("g", ptype, field_index, field_values)
+    if pair.0 {
+        for i in 0u64..pair.1.len() {
+            e.sync_delete_role_link(ptype, pair.1[i].view_of())
+        }
+        e.sort_policies()
+    }
+    pair.0
+}
+
+pub fn Enforcer.has_grouping_policy(e: Enforcer, rule: [str]) -> bool {
+    e.model.has_policy("g", "g", rule)
+}
+
+pub fn Enforcer.has_named_grouping_policy(e: Enforcer, ptype: str, rule: [str]) -> bool {
+    e.model.has_policy("g", ptype, rule)
+}
+
+pub fn Enforcer.get_grouping_policy(e: Enforcer) -> Vec<Vec<str>> {
+    e.model.get_policy("g", "g")
+}
+
+pub fn Enforcer.get_named_grouping_policy(e: Enforcer, ptype: str) -> Vec<Vec<str>> {
+    e.model.get_policy("g", ptype)
+}
+
+pub fn Enforcer.get_filtered_grouping_policy(e: Enforcer, field_index: u64, field_values: [str]) -> Vec<Vec<str>> {
+    e.model.get_filtered_policy("g", "g", field_index, field_values)
+}
+
+pub fn Enforcer.get_filtered_named_grouping_policy(
+    e: Enforcer,
+    ptype: str,
+    field_index: u64,
+    field_values: [str],
+) -> Vec<Vec<str>> {
+    e.model.get_filtered_policy("g", ptype, field_index, field_values)
+}
+
+pub fn Enforcer.get_all_subjects(e: Enforcer) -> Vec<str> {
+    e.model.get_values_for_field_in_policy("p", "p", 0u64)
+}
+
+pub fn Enforcer.get_all_objects(e: Enforcer) -> Vec<str> {
+    e.model.get_values_for_field_in_policy("p", "p", 1u64)
+}
+
+pub fn Enforcer.get_all_actions(e: Enforcer) -> Vec<str> {
+    e.model.get_values_for_field_in_policy("p", "p", 2u64)
+}
+
+pub fn Enforcer.get_all_roles(e: Enforcer) -> Vec<str> {
+    e.model.get_values_for_field_in_policy("g", "g", 1u64)
+}
+
+/// Clears all `p*` and `g*` policies and clears all `RoleManager` graphs.
+pub fn Enforcer.clear_policy(mut e: Enforcer) {
+    e.model.clear_policy()
+    let n: u64 = e.role_managers.len()
+    for i in 0u64..n {
+        let rms: [RoleManager] = e.role_managers.values_view_mut()
+        rms[i].clear()
+    }
+}
+
+/// Exports all current `p*` and `g*` policies to Casbin CSV format.
+pub fn Enforcer.export_policy_csv(e: Enforcer) -> str {
+    export_policy_csv(e.model)
+}
+
+/// Replaces current policies by loading from `csv_text` (rolling back on error).
+pub fn Enforcer.load_policy_csv(mut e: Enforcer, csv_text: str) fails { CasbinError } {
+    let backup: Model = e.model.clone()
+    e.model.clear_policy()
+    try {
+        load_policy_csv(mut e.model, csv_text)?
+    } catch {
+        err => {
+            e.model = move backup
+            fail err
+        },
+    }
+    e.sort_policies()
+    if e.auto_build_role_links {
+        e.build_role_links()
+    }
+}
+
+// ============================================================================
+// RBAC Management API
+// ============================================================================
+
+/// Gets the direct roles assigned to `name` in optional `domain`.
+pub fn Enforcer.get_roles_for_user(e: Enforcer, name: str, domain: Option<str>) -> Vec<str> {
+    let Some(rm) = e.role_managers.get_view_str("g") else { return Vec.new() }
+    rm.get_roles(name, domain)
+}
+
+/// Gets the direct users that have role `name` in optional `domain`.
+pub fn Enforcer.get_users_for_role(e: Enforcer, name: str, domain: Option<str>) -> Vec<str> {
+    let Some(rm) = e.role_managers.get_view_str("g") else { return Vec.new() }
+    rm.get_users(name, domain)
+}
+
+/// Returns `true` if `name` directly has `role` in optional `domain`.
+pub fn Enforcer.has_role_for_user(e: Enforcer, name: str, role: str, domain: Option<str>) -> bool {
+    let roles: Vec<str> = e.get_roles_for_user(name, domain)
+    for i in 0u64..roles.len() {
+        if roles[i] == role { return true }
+    }
+    false
+}
+
+/// Assigns `role` to `user` in optional `domain`.
+pub fn Enforcer.add_role_for_user(mut e: Enforcer, user: str, role: str, domain: Option<str>) -> bool {
+    match domain {
+        .Some(d) => {
+            let rule: Vec<str> = Vec.with_capacity(3u64)
+            rule.push(user.clone())
+            rule.push(role.clone())
+            rule.push(d.clone())
+            e.add_grouping_policy(rule.view_of())
+        },
+        .None => {
+            let rule: Vec<str> = Vec.with_capacity(2u64)
+            rule.push(user.clone())
+            rule.push(role.clone())
+            e.add_grouping_policy(rule.view_of())
+        },
+    }
+}
+
+/// Assigns multiple `roles` to `user` in optional `domain`.
+pub fn Enforcer.add_roles_for_user(mut e: Enforcer, user: str, roles: [str], domain: Option<str>) -> bool {
+    let rules: Vec<Vec<str>> = Vec.with_capacity(roles.len)
+    for i in 0u64..roles.len {
+        let row: Vec<str> = Vec.new()
+        row.push(user.clone())
+        row.push(roles[i].clone())
+        if domain is .Some(d) {
+            row.push(d.clone())
+        }
+        rules.push(move row)
+    }
+    e.add_grouping_policies(move rules)
+}
+
+/// Removes `role` from `user` in optional `domain`.
+pub fn Enforcer.delete_role_for_user(mut e: Enforcer, user: str, role: str, domain: Option<str>) -> bool {
+    match domain {
+        .Some(d) => {
+            let rule: Vec<str> = Vec.with_capacity(3u64)
+            rule.push(user.clone())
+            rule.push(role.clone())
+            rule.push(d.clone())
+            e.remove_grouping_policy(rule.view_of())
+        },
+        .None => {
+            let rule: Vec<str> = Vec.with_capacity(2u64)
+            rule.push(user.clone())
+            rule.push(role.clone())
+            e.remove_grouping_policy(rule.view_of())
+        },
+    }
+}
+
+/// Removes all roles for `user` in optional `domain`.
+pub fn Enforcer.delete_roles_for_user(mut e: Enforcer, user: str, domain: Option<str>) -> bool {
+    match domain {
+        .Some(d) => {
+            let filt: Vec<str> = Vec.with_capacity(3u64)
+            filt.push(user.clone())
+            filt.push("")
+            filt.push(d.clone())
+            e.remove_filtered_grouping_policy(0u64, filt.view_of())
+        },
+        .None => {
+            let filt: Vec<str> = Vec.with_capacity(1u64)
+            filt.push(user.clone())
+            e.remove_filtered_grouping_policy(0u64, filt.view_of())
+        },
+    }
+}
+
+/// Deletes `user` from all grouping policies and direct policy rows.
+pub fn Enforcer.delete_user(mut e: Enforcer, user: str) -> bool {
+    let filt: Vec<str> = Vec.with_capacity(1u64)
+    filt.push(user.clone())
+    let r1: bool = e.remove_filtered_grouping_policy(0u64, filt.view_of())
+    let r2: bool = e.remove_filtered_policy(0u64, filt.view_of())
+    r1 || r2
+}
+
+/// Deletes `role` from all role assignments and direct policy rows.
+pub fn Enforcer.delete_role(mut e: Enforcer, role: str) -> bool {
+    let filt: Vec<str> = Vec.with_capacity(1u64)
+    filt.push(role.clone())
+    let r1: bool = e.remove_filtered_grouping_policy(1u64, filt.view_of())
+    let r2: bool = e.remove_filtered_policy(0u64, filt.view_of())
+    r1 || r2
+}
+
+/// Adds a permission (e.g. `["data1", "read"]`) for `user` or role.
+pub fn Enforcer.add_permission_for_user(mut e: Enforcer, user: str, permission: [str]) -> bool {
+    let rule: Vec<str> = Vec.with_capacity(permission.len + 1u64)
+    rule.push(user.clone())
+    for i in 0u64..permission.len {
+        rule.push(permission[i].clone())
+    }
+    e.add_policy(rule.view_of())
+}
+
+/// Removes a permission from `user` or role.
+pub fn Enforcer.delete_permission_for_user(mut e: Enforcer, user: str, permission: [str]) -> bool {
+    let rule: Vec<str> = Vec.with_capacity(permission.len + 1u64)
+    rule.push(user.clone())
+    for i in 0u64..permission.len {
+        rule.push(permission[i].clone())
+    }
+    e.remove_policy(rule.view_of())
+}
+
+/// Deletes all direct permissions for `user`.
+pub fn Enforcer.delete_permissions_for_user(mut e: Enforcer, user: str) -> bool {
+    let filt: Vec<str> = Vec.with_capacity(1u64)
+    filt.push(user.clone())
+    e.remove_filtered_policy(0u64, filt.view_of())
+}
+
+/// Checks if `user` directly has `permission`.
+pub fn Enforcer.has_permission_for_user(e: Enforcer, user: str, permission: [str]) -> bool {
+    let rule: Vec<str> = Vec.with_capacity(permission.len + 1u64)
+    rule.push(user.clone())
+    for i in 0u64..permission.len {
+        rule.push(permission[i].clone())
+    }
+    e.has_policy(rule.view_of())
+}
+
+/// Gets all direct permissions for `user` (filtered by optional `domain` at field index 1).
+pub fn Enforcer.get_permissions_for_user(e: Enforcer, user: str, domain: Option<str>) -> Vec<Vec<str>> {
+    match domain {
+        .Some(d) => {
+            let filt: Vec<str> = Vec.with_capacity(2u64)
+            filt.push(user.clone())
+            filt.push(d.clone())
+            e.get_filtered_policy(0u64, filt.view_of())
+        },
+        .None => {
+            let filt: Vec<str> = Vec.with_capacity(1u64)
+            filt.push(user.clone())
+            e.get_filtered_policy(0u64, filt.view_of())
+        },
+    }
+}
+
+/// Gets all implicit (direct + transitively inherited) roles for `name` in optional `domain`.
+/// Cycle-safe via visited tracking.
+pub fn Enforcer.get_implicit_roles_for_user(e: Enforcer, name: str, domain: Option<str>) -> Vec<str> {
+    let res: Vec<str> = Vec.new()
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(casbin_sip_key())
+    let queue: Vec<str> = Vec.new()
+    queue.push(name.clone())
+
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur: str = queue[head].clone()
+        head += 1u64
+        let roles: Vec<str> = e.get_roles_for_user(cur, domain)
+        for i in 0u64..roles.len() {
+            let r: str = roles[i].clone()
+            if !seen.contains_str(r) {
+                seen.insert(r.clone(), true)
+                res.push(r.clone())
+                queue.push(move r)
+            }
+        }
+    }
+    res
+}
+
+/// Gets all direct and inherited permissions for `user` in optional `domain`.
+pub fn Enforcer.get_implicit_permissions_for_user(e: Enforcer, user: str, domain: Option<str>) -> Vec<Vec<str>> {
+    let roles: Vec<str> = Vec.new()
+    roles.push(user.clone())
+    let implicit: Vec<str> = e.get_implicit_roles_for_user(user, domain)
+    for r in move implicit {
+        roles.push(move r)
+    }
+
+    let out: Vec<Vec<str>> = Vec.new()
+    for i in 0u64..roles.len() {
+        let perms: Vec<Vec<str>> = e.get_permissions_for_user(roles[i], domain)
+        for p in move perms {
+            out.push(move p)
+        }
+    }
+    out
+}
+
+/// Gets all non-role users who implicitly hold `permission` (e.g. `["data1", "read"]`).
+pub fn Enforcer.get_implicit_users_for_permission(e: Enforcer, permission: [str]) -> Vec<str> fails { CasbinError } {
+    let roles: Vec<str> = e.get_all_roles()
+    let role_set: std.SecureMap<str, bool> = std.SecureMap.with_key(casbin_sip_key())
+    for i in 0u64..roles.len() {
+        role_set.insert(roles[i].clone(), true)
+    }
+
+    let subjects: Vec<str> = Vec.new()
+    let sub_seen: std.SecureMap<str, bool> = std.SecureMap.with_key(casbin_sip_key())
+    let direct_subs: Vec<str> = e.get_all_subjects()
+    for i in 0u64..direct_subs.len() {
+        let s: str = direct_subs[i].clone()
+        if !role_set.contains_str(s) && !sub_seen.contains_str(s) {
+            sub_seen.insert(s.clone(), true)
+            subjects.push(move s)
+        }
+    }
+    for i in 0u64..roles.len() {
+        let users: Vec<str> = e.get_users_for_role(roles[i], .None)
+        for j in 0u64..users.len() {
+            let u: str = users[j].clone()
+            if !role_set.contains_str(u) && !sub_seen.contains_str(u) {
+                sub_seen.insert(u.clone(), true)
+                subjects.push(move u)
+            }
+        }
+    }
+
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..subjects.len() {
+        let req: Vec<str> = Vec.with_capacity(permission.len + 1u64)
+        req.push(subjects[i].clone())
+        for j in 0u64..permission.len {
+            req.push(permission[j].clone())
+        }
+        if e.enforce(req.view_of())? {
+            out.push(subjects[i].clone())
+        }
+    }
+    out
+}

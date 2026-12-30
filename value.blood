@@ -1,0 +1,279 @@
+/// Dynamic value representation for RBAC/ABAC requests, attributes, and matcher evaluation.
+namespace casbin
+
+/// Runtime value used in matcher expressions and ABAC request objects.
+@derive(std.Eq, std.Show)
+pub enum Value {
+    Null,
+    Bool { pub value: bool },
+    Int { pub value: i64 },
+    Float { pub value: f64 },
+    Str { pub value: str },
+    List { pub items: Vec<Value> },
+    Object { pub keys: Vec<str>, pub values: Vec<Value> },
+}
+
+/// Creates a `Value.Null`.
+pub fn Value.null() -> Value { Value.Null }
+
+/// Creates a `Value.Bool`.
+pub fn Value.bool(v: bool) -> Value { Value.Bool { value: v } }
+
+/// Creates a `Value.Int`.
+pub fn Value.int(v: i64) -> Value { Value.Int { value: v } }
+
+/// Creates a `Value.Float`.
+pub fn Value.float(v: f64) -> Value { Value.Float { value: v } }
+
+/// Creates a `Value.Str`.
+pub fn Value.str(v: str) -> Value { Value.Str { value: v.clone() } }
+
+/// Creates a `Value.Str` taking ownership of `v`.
+pub fn Value.from_str(move v: str) -> Value { Value.Str { value: move v } }
+
+/// Creates a `Value.List` taking ownership of `items`.
+pub fn Value.list(move items: Vec<Value>) -> Value { Value.List { items: move items } }
+
+/// Creates an empty `Value.Object`.
+pub fn Value.object() -> Value { Value.Object { keys: Vec.new(), values: Vec.new() } }
+
+/// Inserts or updates a field on a `Value.Object`, returning the updated object.
+/// If `obj` is not an `Object`, promotes it to an empty `Object` containing the field.
+pub fn Value.with_field(move obj: Value, key: str, move val: Value) -> Value {
+    match move obj {
+        .Object { keys, values } => {
+            let ks: Vec<str> = move keys
+            let vs: Vec<Value> = move values
+            let n: u64 = ks.len()
+            for i in 0u64..n {
+                if ks[i] == key {
+                    vs[i] = move val
+                    return Value.Object { keys: move ks, values: move vs }
+                }
+            }
+            ks.push(key.clone())
+            vs.push(move val)
+            Value.Object { keys: move ks, values: move vs }
+        },
+        _ => {
+            let ks: Vec<str> = Vec.new()
+            let vs: Vec<Value> = Vec.new()
+            ks.push(key.clone())
+            vs.push(move val)
+            Value.Object { keys: move ks, values: move vs }
+        },
+    }
+}
+
+/// Parses a JSON string (RFC 8259) into a `casbin.Value` for ergonomic ABAC requests.
+pub fn Value.from_json(json_text: str) -> Value fails { CasbinError } {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(json_text)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail CasbinError.MatcherError {
+            message: "invalid JSON at byte ${at}: expected ${expected}",
+        },
+    }
+    Value.from_json_value(parsed)
+}
+
+/// Converts a `std.json.Value` into a `casbin.Value`.
+pub fn Value.from_json_value(v: std.json.Value) -> Value {
+    match v {
+        .Null => Value.Null,
+        .Bool { value } => Value.Bool { value },
+        .Number { value } => {
+            let text: view str = value.text
+            let int_opt: Option<i64> = try {
+                .Some(std.num.parse_i64(text)?)
+            } catch {
+                std.Malformed {} | std.Overflow {} => .None,
+            }
+            if int_opt is .Some(n) {
+                return Value.Int { value: n }
+            }
+            let flt_opt: Option<f64> = try {
+                .Some(std.num.parse_f64(text)?)
+            } catch {
+                std.Malformed {} => .None,
+            }
+            if flt_opt is .Some(f) {
+                Value.Float { value: f }
+            } else {
+                Value.Str { value: value.text.clone() }
+            }
+        },
+        .Str { value } => Value.Str { value: value.clone() },
+        .List { items } => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for item in items.view_of() {
+                out.push(Value.from_json_value(item))
+            }
+            Value.List { items: move out }
+        },
+        .Object { keys, values } => {
+            let n: u64 = keys.len()
+            let ks: Vec<str> = Vec.with_capacity(n)
+            let vs: Vec<Value> = Vec.with_capacity(n)
+            let kview: [str] = keys.view_of()
+            let vview: [std.json.Value] = values.view_of()
+            for i in 0u64..n {
+                ks.push(kview[i].clone())
+                vs.push(Value.from_json_value(vview[i]))
+            }
+            Value.Object { keys: move ks, values: move vs }
+        },
+    }
+}
+
+/// Borrows a field of a `Value.Object` without cloning, or returns `.None`.
+/// Last-key-wins if duplicate keys exist.
+pub fn Value.get_field_view(v: Value, name: str) -> Option<view Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = keys.len()
+            let i: u64 = n
+            while i > 0u64 {
+                i -= 1u64
+                if keys[i] == name {
+                    return values.get_view(i)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Borrows the inner string when `v` is `Value.Str`.
+pub fn Value.as_str_view(v: Value) -> Option<view str> {
+    match v {
+        .Str { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// Extracts a `bool` when `v` is `Value.Bool`.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// Extracts an `i64` when `v` is `Value.Int`.
+pub fn Value.as_int(v: Value) -> Option<i64> {
+    match v {
+        .Int { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// Extracts an `f64` from either `Value.Float` or `Value.Int`.
+pub fn Value.as_float(v: Value) -> Option<f64> {
+    match v {
+        .Float { value } => .Some(value),
+        .Int { value } => .Some(value.to_f64()),
+        _ => .None,
+    }
+}
+
+/// Formats a `Value` as plain text (used when passing values to string built-ins).
+pub fn Value.to_text(v: Value) -> str {
+    match v {
+        .Null => "",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Int { value } => "${value}",
+        .Float { value } => "${value}",
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_byte('[')
+            let n: u64 = items.len()
+            for i in 0u64..n {
+                if i > 0u64 { b.push_str(", ") }
+                b.push_str(Value.to_text(items[i]))
+            }
+            b.push_byte(']')
+            b.to_str() catch { std.Malformed {} => "[]" }
+        },
+        .Object { keys, values } => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_byte('{')
+            let n: u64 = keys.len()
+            for i in 0u64..n {
+                if i > 0u64 { b.push_str(", ") }
+                b.push_str(keys[i])
+                b.push_str(": ")
+                b.push_str(Value.to_text(values[i]))
+            }
+            b.push_byte('}')
+            b.to_str() catch { std.Malformed {} => "{}" }
+        },
+    }
+}
+
+/// Semantic equality between two `Value` instances (supports `Int` vs `Float` comparison).
+pub fn value_eq(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Int { value: x }, .Int { value: y }) => x == y,
+        (.Float { value: x }, .Float { value: y }) => x == y,
+        (.Int { value: x }, .Float { value: y }) => x.to_f64() == y,
+        (.Float { value: x }, .Int { value: y }) => x == y.to_f64(),
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            let n: u64 = xs.len()
+            for i in 0u64..n {
+                if !value_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        },
+        (.Object { keys: ak, values: av }, .Object { keys: bk, values: bv }) => {
+            if ak.len() != bk.len() { return false }
+            let n: u64 = ak.len()
+            for i in 0u64..n {
+                let Some(other) = Value.get_field_view(b, ak[i]) else { return false }
+                if !value_eq(av[i], other) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Ordering comparison between two `Value` instances (`Int`/`Float`/`Str`/`Bool`).
+pub fn value_cmp(a: Value, b: Value) -> Option<Ordering> {
+    match (a, b) {
+        (.Int { value: x }, .Int { value: y }) => .Some(x.cmp(y)),
+        (.Float { value: x }, .Float { value: y }) => {
+            if x < y { .Some(.Less) }
+            else if x > y { .Some(.Greater) }
+            else if x == y { .Some(.Equal) }
+            else { .None }
+        },
+        (.Int { value: x }, .Float { value: y }) => {
+            let xf: f64 = x.to_f64()
+            if xf < y { .Some(.Less) }
+            else if xf > y { .Some(.Greater) }
+            else if xf == y { .Some(.Equal) }
+            else { .None }
+        },
+        (.Float { value: x }, .Int { value: y }) => {
+            let yf: f64 = y.to_f64()
+            if x < yf { .Some(.Less) }
+            else if x > yf { .Some(.Greater) }
+            else if x == yf { .Some(.Equal) }
+            else { .None }
+        },
+        (.Str { value: x }, .Str { value: y }) => .Some(x.cmp(y)),
+        (.Bool { value: x }, .Bool { value: y }) => {
+            if x == y { .Some(.Equal) }
+            else if !x && y { .Some(.Less) }
+            else { .Some(.Greater) }
+        },
+        _ => .None,
+    }
+}

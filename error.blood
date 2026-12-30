@@ -1,0 +1,49 @@
+/// Error types and diagnostic formatting for `casbin`.
+namespace casbin
+
+/// Errors returned while parsing PERM models, loading CSV policies,
+/// compiling or evaluating matchers, managing RBAC roles, or enforcing requests.
+@derive(std.Eq, std.Show)
+pub enum CasbinError {
+    /// Invalid INI/PERM configuration syntax.
+    ConfigError { pub line: u64, pub message: str },
+    /// Missing or invalid PERM model section (`r`, `p`, `g`, `e`, `m`).
+    ModelError { pub section: str, pub message: str },
+    /// Invalid policy CSV line or mismatched policy arity.
+    PolicyError { pub message: str },
+    /// Request arity does not match `[request_definition]`.
+    RequestError { pub expected: u64, pub actual: u64 },
+    /// Matcher compilation or runtime evaluation failure.
+    MatcherError { pub message: str },
+    /// Invalid pattern or IP/CIDR passed to a built-in matcher function.
+    InvalidPattern { pub func: str, pub message: str },
+    /// Unsupported `[policy_effect]` expression.
+    UnsupportedEffect { pub effect: str },
+    /// Role manager lookup or mutation error.
+    RbacError { pub message: str },
+    /// Role inheritance cycle detected (e.g. `a -> b -> a`).
+    CycleDetected { pub cycle: str },
+}
+
+/// Formats a `CasbinError` into a human-readable message.
+pub fn CasbinError.format(e: CasbinError) -> str {
+    match e {
+        .ConfigError { line, message } => "config error at line ${line}: ${message}",
+        .ModelError { section, message } => "model error [${section}]: ${message}",
+        .PolicyError { message } => "policy error: ${message}",
+        .RequestError { expected, actual } => "request length mismatch: expected ${expected}, got ${actual}",
+        .MatcherError { message } => "matcher error: ${message}",
+        .InvalidPattern { func, message } => "${func}: ${message}",
+        .UnsupportedEffect { effect } => "unsupported policy effect: `${effect}`",
+        .RbacError { message } => "rbac error: ${message}",
+        .CycleDetected { cycle } => "cycle detected: ${cycle}",
+    }
+}
+
+/// Default deterministic SipHash key for `caps: []` pure operation.
+priv fn casbin_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x43u8, 0x41u8, 0x53u8, 0x42u8, 0x49u8, 0x4Eu8, 0x2Du8, 0x42u8,
+        0x4Cu8, 0x4Fu8, 0x4Fu8, 0x44u8, 0x2Du8, 0x56u8, 0x30u8, 0x31u8,
+    ])
+}

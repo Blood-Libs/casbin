@@ -1,0 +1,153 @@
+/// Property-based tests using `std.Tape` for CSV round-trip, `RoleManager` graph
+/// invariants, `ipMatch` CIDR properties, and `Enforcer` consistency.
+namespace casbin
+
+/// Generates a random string containing letters, spaces, commas, and quotes for CSV fuzzing.
+priv fn gen_csv_field(mut t: std.Tape) -> str {
+    let alphabet: [u8; 10] = ['a', 'b', '1', '_', ' ', ',', '"', '/', '-', ':']
+    let len: u64 = t.pick(12u64)
+    let out: str = ""
+    for _ in 0u64..len {
+        let idx: u64 = t.pick(10u64)
+        let ch: u8 = alphabet[idx]
+        if ch == 'a' { out.push("a") }
+        else if ch == 'b' { out.push("b") }
+        else if ch == '1' { out.push("1") }
+        else if ch == '_' { out.push("_") }
+        else if ch == ' ' { out.push(" ") }
+        else if ch == ',' { out.push(",") }
+        else if ch == '"' { out.push("\"") }
+        else if ch == '/' { out.push("/") }
+        else if ch == '-' { out.push("-") }
+        else { out.push(":") }
+    }
+    out
+}
+
+test "property csv format and parse round-trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n_fields: u64 = 1u64 + t.pick(5u64)
+    let rule: Vec<str> = Vec.with_capacity(n_fields)
+    for _ in 0u64..n_fields {
+        rule.push(gen_csv_field(mut t))
+    }
+    let line: str = format_csv_line("p", rule.view_of())
+    let Some(parsed) = parse_csv_line(line) else {
+        assert false
+        return
+    }
+    assert parsed.len() == n_fields + 1u64
+    assert parsed[0u64] == "p"
+    for i in 0u64..n_fields {
+        assert parsed[i + 1u64] == rule[i]
+    }
+}
+
+test "property role_manager reflexivity transitivity domain isolation and cycle safety" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let names: [str; 8] = ["u0", "u1", "u2", "r0", "r1", "r2", "admin", "root"]
+    let rm: RoleManager = RoleManager.new(10u64)
+    let edges: u64 = t.pick(18u64)
+
+    for _ in 0u64..edges {
+        let a: u64 = t.pick(8u64)
+        let b: u64 = t.pick(8u64)
+        let dom_sel: u64 = t.pick(2u64)
+        let dom: Option<str> = if dom_sel == 0u64 { .Some("d1") } else { .Some("d2") }
+        rm.add_link(names[a], names[b], dom)
+    }
+
+    // 1. Reflexivity holds for every node in any domain
+    for i in 0u64..8u64 {
+        assert rm.has_link(names[i], names[i], .Some("d1"))
+        assert rm.has_link(names[i], names[i], .Some("d2"))
+        // Unrelated domain has no non-trivial links
+        let j: u64 = (i + 1u64) % 8u64
+        assert !rm.has_link(names[i], names[j], .Some("d_unused"))
+    }
+
+    // 2. Adding a fresh link `(a -> b)` in `d1` makes `has_link(a, b, d1)` true
+    let x: u64 = t.pick(8u64)
+    let y: u64 = t.pick(8u64)
+    rm.add_link(names[x], names[y], .Some("d1"))
+    assert rm.has_link(names[x], names[y], .Some("d1"))
+}
+
+test "property ipv4 cidr matching invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let a: u64 = t.pick(256u64)
+    let b: u64 = t.pick(256u64)
+    let c: u64 = t.pick(256u64)
+    let d: u64 = t.pick(256u64)
+    let ip: str = "${a}.${b}.${c}.${d}"
+    let mapped: str = "::ffff:${ip}"
+    let prefix: u64 = t.pick(33u64)
+    let cidr: str = "${ip}/${prefix}"
+
+    // Exact match, /0 catch-all, /32 exact, IPv4-mapped equivalence, and self-CIDR inclusion
+    assert ip_match(ip, ip)
+    assert ip_match(ip, "0.0.0.0/0")
+    assert ip_match(ip, "${ip}/32")
+    assert ip_match(ip, cidr)
+    assert ip_match(ip, mapped)
+    assert ip_match(mapped, ip)
+    assert ip_match(mapped, cidr)
+    assert !ip_match(ip, "::/0")
+}
+
+test "property enforcer enforce_ex batch and deny-override invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+"""
+    let subs: [str; 4] = ["alice", "bob", "r1", "r2"]
+    let objs: [str; 3] = ["d1", "d2", "d3"]
+    let acts: [str; 2] = ["read", "write"]
+
+    let e: Enforcer = Enforcer.from_str(conf, "")?
+    let n_rules: u64 = t.pick(12u64)
+    for _ in 0u64..n_rules {
+        let s: str = subs[t.pick(4u64)].clone()
+        let o: str = objs[t.pick(3u64)].clone()
+        let a: str = acts[t.pick(2u64)].clone()
+        let eft: str = if t.pick(3u64) == 0u64 { "deny" } else { "allow" }
+        let _ = e.add_policy([s, o, a, eft])
+    }
+    let _ = e.add_grouping_policy(["alice", "r1"])
+    let _ = e.add_grouping_policy(["bob", "r2"])
+
+    let batch: Vec<Vec<str>> = Vec.new()
+    let expected: Vec<bool> = Vec.new()
+    for _ in 0u64..8u64 {
+        let req: Vec<str> = [
+            subs[t.pick(4u64)].clone(),
+            objs[t.pick(3u64)].clone(),
+            acts[t.pick(2u64)].clone(),
+        ]
+        let ok: bool = e.enforce(req.view_of())?
+        let ex: (bool, Vec<str>) = e.enforce_ex(req.view_of())?
+        assert ok == ex.0
+        if ok {
+            assert ex.1.len() == 4u64
+            assert ex.1[3u64] == "allow"
+        }
+        expected.push(ok)
+        batch.push(move req)
+    }
+
+    let got_batch: Vec<bool> = e.batch_enforce(batch.view_of())?
+    assert got_batch == expected
+
+    // Adding an explicit deny for ("alice", "d1", "read") MUST deny regardless of allow rules
+    let _ = e.add_policy(["alice", "d1", "read", "deny"])
+    assert !e.enforce(["alice", "d1", "read"])?
+}

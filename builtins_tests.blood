@@ -1,0 +1,243 @@
+/// Unit tests for all Casbin built-in matcher functions (ported from `apache/casbin-rs`).
+namespace casbin
+
+test "key_match basic and utf8" {
+    assert key_match("/foo/bar", "/foo/*")
+    assert !key_match("/bar/foo", "/foo/*")
+    assert key_match("/bar", "/ba*")
+    assert !key_match("ééééé", "/foo/*")
+    assert key_match("/éé/bar", "/éé/*")
+    assert key_match("/exact", "/exact")
+    assert !key_match("/exact/more", "/exact")
+}
+
+test "key_get cases" {
+    assert key_get("/foo", "/foo") == ""
+    assert key_get("/foo", "/foo*") == ""
+    assert key_get("/foo", "/foo/*") == ""
+    assert key_get("/foo/bar", "/foo") == ""
+    assert key_get("/foo/bar", "/foo*") == "/bar"
+    assert key_get("/foo/bar", "/foo/*") == "bar"
+    assert key_get("/foobar", "/foo") == ""
+    assert key_get("/foobar", "/foo*") == "bar"
+    assert key_get("/foobar", "/foo/*") == ""
+    assert key_get("ééééé", "/foo/*") == ""
+    assert key_get("/éé/bar", "/éé/*") == "bar"
+}
+
+test "key_match2 cases including gh282" {
+    assert key_match2("/foo/bar", "/foo/*")
+    assert key_match2("/foo/bar/baz", "/foo/*")
+    assert key_match2("/foo/baz", "/foo/:bar")
+    assert key_match2("/foo/baz", "/:foo/:bar")
+    assert key_match2("/foo/baz/foo", "/foo/:bar/foo")
+    assert !key_match2("/baz", "/foo")
+
+    // GH Issue #282
+    assert key_match2("/foo/bar", "/foo/:")
+    assert !key_match2("/foo/bar/baz", "/foo/:")
+    assert key_match2("/foo/bar/baz", "/foo/:/baz")
+    assert !key_match2("/foo/bar", "/foo/:/baz")
+}
+
+test "key_get2 cases" {
+    assert key_get2("/foo", "/foo", "id") == ""
+    assert key_get2("/foo", "/foo*", "id") == ""
+    assert key_get2("/foo", "/foo/*", "id") == ""
+    assert key_get2("/foo/bar", "/foo", "id") == ""
+    assert key_get2("/foo/bar", "/foo*", "id") == ""
+    assert key_get2("/foo/bar", "/foo/*", "id") == ""
+    assert key_get2("/foobar", "/foo", "id") == ""
+    assert key_get2("/foobar", "/foo*", "id") == ""
+    assert key_get2("/foobar", "/foo/*", "id") == ""
+
+    assert key_get2("/", "/:resource", "resource") == ""
+    assert key_get2("/resource1", "/:resource", "resource") == "resource1"
+    assert key_get2("/myid", "/:id/using/:resId", "id") == ""
+    assert key_get2("/myid/using/myresid", "/:id/using/:resId", "id") == "myid"
+    assert key_get2("/myid/using/myresid", "/:id/using/:resId", "resId") == "myresid"
+
+    assert key_get2("/proxy/myid", "/proxy/:id/*", "id") == ""
+    assert key_get2("/proxy/myid/", "/proxy/:id/*", "id") == "myid"
+    assert key_get2("/proxy/myid/res", "/proxy/:id/*", "id") == "myid"
+    assert key_get2("/proxy/myid/res/res2", "/proxy/:id/*", "id") == "myid"
+    assert key_get2("/proxy/myid/res/res2/res3", "/proxy/:id/*", "id") == "myid"
+    assert key_get2("/proxy/myid/res/res2/res3", "/proxy/:id/res/*", "id") == "myid"
+    assert key_get2("/proxy/", "/proxy/:id/*", "id") == ""
+
+    assert key_get2("/alice", "/:id", "id") == "alice"
+    assert key_get2("/alice/all", "/:id/all", "id") == "alice"
+    assert key_get2("/alice", "/:id/all", "id") == ""
+    assert key_get2("/alice/all", "/:id", "id") == ""
+    assert key_get2("/alice/all", "/:/all", "") == ""
+    assert key_get2("/a/123", "/(a|b)/:id", "id") == "123"
+}
+
+test "key_match3 cases including gh282" {
+    assert key_match3("/foo/bar", "/foo/*")
+    assert key_match3("/foo/bar/baz", "/foo/*")
+    assert key_match3("/foo/baz", "/foo/{bar}")
+    assert key_match3("/foo/baz/foo", "/foo/{bar}/foo")
+    assert !key_match3("/baz", "/foo")
+
+    // GH Issue #282
+    assert key_match3("/foo/bar", "/foo/{}")
+    assert key_match3("/foo/{}", "/foo/{}")
+    assert !key_match3("/foo/bar/baz", "/foo/{}")
+    assert !key_match3("/foo/bar", "/foo/{}/baz")
+    assert key_match3("/foo/bar/baz", "/foo/{}/baz")
+}
+
+test "key_get3 cases" {
+    assert key_get3("/foo", "/foo", "id") == ""
+    assert key_get3("/foo", "/foo*", "id") == ""
+    assert key_get3("/foo", "/foo/*", "id") == ""
+    assert key_get3("/foo/bar", "/foo", "id") == ""
+    assert key_get3("/foo/bar", "/foo*", "id") == ""
+    assert key_get3("/foo/bar", "/foo/*", "id") == ""
+    assert key_get3("/", "/{resource}", "resource") == ""
+    assert key_get3("/resource1", "/{resource}", "resource") == "resource1"
+    assert key_get3("/myid", "/{id}/using/{resId}", "id") == ""
+    assert key_get3("/myid/using/myresid", "/{id}/using/{resId}", "id") == "myid"
+    assert key_get3("/myid/using/myresid", "/{id}/using/{resId}", "resId") == "myresid"
+    assert key_get3("/proxy/myid", "/proxy/{id}/*", "id") == ""
+    assert key_get3("/proxy/myid/", "/proxy/{id}/*", "id") == "myid"
+    assert key_get3("/proxy/myid/res", "/proxy/{id}/*", "id") == "myid"
+    assert key_get3("/proxy/myid/res/res2/res3", "/proxy/{id}/res/*", "id") == "myid"
+    assert key_get3("/proxy/", "/proxy/{id}/*", "id") == ""
+    assert key_get3("/api/group1_group_name/project1_admin/info", "/api/{proj}_admin/info", "proj") == ""
+    assert key_get3("/{id/using/myresid", "/{id/using/{resId}", "resId") == "myresid"
+    assert key_get3("/{id/using/myresid/status}", "/{id/using/{resId}/status}", "resId") == "myresid"
+    assert key_get3("/proxy/myid/res/res2/res3", "/proxy/{id}/*/{res}", "res") == "res3"
+    assert key_get3("/api/project1_admin/info", "/api/{proj}_admin/info", "proj") == "project1"
+    assert key_get3("/api/group1_group_name/project1_admin/info", "/api/{g}_{gn}/{proj}_admin/info", "g") == "group1"
+    assert key_get3("/api/group1_group_name/project1_admin/info", "/api/{g}_{gn}/{proj}_admin/info", "gn") == "group_name"
+    assert key_get3("/api/group1_group_name/project1_admin/info", "/api/{g}_{gn}/{proj}_admin/info", "proj") == "project1"
+    assert key_get3("/b/123", "/(a|b)/{id}", "id") == "123"
+}
+
+test "key_match4 cases" {
+    assert key_match4("/parent/123/child/123", "/parent/{id}/child/{id}")
+    assert !key_match4("/parent/123/child/456", "/parent/{id}/child/{id}")
+    assert key_match4("/parent/123/child/123", "/parent/{id}/child/{another_id}")
+    assert key_match4("/parent/123/child/456", "/parent/{id}/child/{another_id}")
+    assert key_match4("/parent/123/child/123/book/123", "/parent/{id}/child/{id}/book/{id}")
+    assert !key_match4("/parent/123/child/123/book/456", "/parent/{id}/child/{id}/book/{id}")
+    assert !key_match4("/parent/123/child/456/book/123", "/parent/{id}/child/{id}/book/{id}")
+    assert !key_match4("/parent/123/child/456/book/", "/parent/{id}/child/{id}/book/{id}")
+    assert !key_match4("/parent/123/child/456", "/parent/{id}/child/{id}/book/{id}")
+    assert !key_match4("/parent/123/child/123", "/parent/{i/d}/child/{i/d}")
+    assert key_match4("/a/123/123", "/(a|b)/{id}/{id}")
+    assert !key_match4("/a/123/456", "/(a|b)/{id}/{id}")
+    assert !key_match4("/123/a/123", "/{id}/(a|b)/{id}x")
+}
+
+test "key_match5 cases" {
+    assert key_match5("/foo/bar?status=1&type=2", "/foo/bar")
+    assert key_match5("/parent/child1", "/parent/*")
+    assert key_match5("/parent/child1?status=1", "/parent/*")
+    assert key_match5("/parent/child1?status=1", "/parent/child1")
+    assert key_match5("/parent/42?a=b", "/parent/{id}")
+    assert !key_match5("/parent/42/extra?a=b", "/parent/{id}")
+}
+
+test "regex_match and invalid patterns" {
+    assert regex_match("foobar", "^foo*")
+    assert !regex_match("barfoo", "^foo*")
+    assert regex_match("GET", "(GET)|(POST)")
+    assert regex_match("POST", "(GET)|(POST)")
+    assert !regex_match("DELETE", "(GET)|(POST)")
+
+    assert !regex_match("foo", "foo(")
+    assert !key_match2("/foo/(", "/foo/(")
+    assert !key_match3("/foo/(", "/foo/(")
+    assert !key_match4("/foo/(", "/foo/(")
+    assert !key_match5("/foo/(", "/foo/(")
+    assert key_get2("/foo/(", "/foo/(/:id", "id") == ""
+    assert key_get3("/foo/(", "/foo/(/{id}", "id") == ""
+
+    let r1: Result<bool, CasbinError> = try try_regex_match("foo", "foo(")
+    assert r1.is_err()
+    let r2: Result<bool, CasbinError> = try try_key_match2("/foo/(", "/foo/(")
+    assert r2.is_err()
+    let r3: Result<str, CasbinError> = try try_key_get3("/foo/(", "/foo/(/{id}", "id")
+    assert r3.is_err()
+}
+
+test "ip_match ipv4 ipv6 cidr and mapped" {
+    assert ip_match("::1", "::0:1")
+    assert ip_match("192.168.1.1", "192.168.1.1")
+    assert ip_match("127.0.0.1", "::ffff:127.0.0.1")
+    assert ip_match("::ffff:127.0.0.1", "127.0.0.1")
+    assert ip_match("::ffff:127.0.0.1", "::ffff:127.0.0.1")
+    assert ip_match("192.168.2.123", "192.168.2.0/24")
+    assert !ip_match("::1", "127.0.0.2")
+    assert !ip_match("192.168.2.189", "192.168.1.134/26")
+
+    // IPv4-mapped CIDR
+    assert ip_match("::ffff:192.168.2.123", "192.168.2.0/24")
+    assert !ip_match("::ffff:192.168.3.1", "192.168.2.0/24")
+    assert ip_match("192.168.2.123", "::ffff:192.168.2.0/120")
+    assert ip_match("::ffff:192.168.2.123", "::ffff:192.168.2.0/120")
+    assert !ip_match("192.168.3.1", "::ffff:192.168.2.0/120")
+    assert ip_match("192.168.2.123", "::ffff:0.0.0.0/96")
+    assert ip_match("127.0.0.1", "::ffff:127.0.0.1/128")
+    assert !ip_match("127.0.0.2", "::ffff:127.0.0.1/128")
+    assert !ip_match("192.168.2.123", "::/0")
+    assert !ip_match("::ffff:192.168.2.123", "::/0")
+    assert !ip_match("::ffff:192.168.2.123", "::ffff:0:0/80")
+    assert ip_match("::1", "::/80")
+
+    // Full IPv6 CIDR
+    assert ip_match("2001:db8:85a3::8a2e:370:7334", "2001:db8::/32")
+    assert !ip_match("2001:db9::1", "2001:db8::/32")
+    assert ip_match("fe80::1", "fe80::/10")
+
+    // IPv4-compatible addresses are NOT canonicalized to IPv4
+    assert !ip_match("0.0.0.1", "::1")
+    assert !ip_match("0.0.0.0", "::")
+    assert !ip_match("127.0.0.1", "::127.0.0.1")
+    assert !ip_match("::127.0.0.1", "127.0.0.1")
+    assert !ip_match("::127.0.0.1", "127.0.0.0/8")
+    assert !ip_match("0.0.0.1", "::1/128")
+
+    // Invalid IP / CIDR arguments
+    assert !ip_match("I am alice", "127.0.0.1")
+    assert !ip_match("127.0.0.1", "I am alice")
+    assert !ip_match("127.0.0.1", "127.0.0.0/99")
+    let e1: Result<bool, CasbinError> = try try_ip_match("I am alice", "127.0.0.1")
+    let e2: Result<bool, CasbinError> = try try_ip_match("127.0.0.1", "I am alice")
+    let e3: Result<bool, CasbinError> = try try_ip_match("127.0.0.1", "127.0.0.0/99")
+    let e4: Result<bool, CasbinError> = try try_ip_match("127.0.0.1", "::ffff:127.0.0.1/129")
+    let e5: Result<bool, CasbinError> = try try_ip_match("127.0.0.1", "127.0.0.0/")
+    let e6: Result<bool, CasbinError> = try try_ip_match("127.0.0.1", "127.0.0.0/8/8")
+    assert e1.is_err()
+    assert e2.is_err()
+    assert e3.is_err()
+    assert e4.is_err()
+    assert e5.is_err()
+    assert e6.is_err()
+}
+
+test "glob_match cases" {
+    assert glob_match("/abc/123", "/abc/*")
+    assert !glob_match("/abc/123/456", "/abc/*")
+    assert glob_match("/abc/123/456", "/abc/**")
+    assert glob_match("foo/bar/baz.rs", "**/baz.rs")
+    assert glob_match("baz.rs", "**/baz.rs")
+    assert glob_match("/abc/x", "/abc/?")
+    assert !glob_match("/abc/xy", "/abc/?")
+    assert !glob_match("/abc//", "/abc/?/")
+    assert glob_match("/abc/b", "/abc/[a-c]")
+    assert !glob_match("/abc/d", "/abc/[a-c]")
+    assert glob_match("/abc/d", "/abc/[!a-c]")
+    assert glob_match("/api/v1/users", "/api/{v1,v2}/users")
+    assert glob_match("/api/v2/users", "/api/{v1,v2}/users")
+    assert !glob_match("/api/v3/users", "/api/{v1,v2}/users")
+
+    assert !glob_match("/abc/[", "/abc/[")
+    let e1: Result<bool, CasbinError> = try try_glob_match("/abc/[", "/abc/[")
+    let e2: Result<bool, CasbinError> = try try_glob_match("/abc/{a", "/abc/{a")
+    assert e1.is_err()
+    assert e2.is_err()
+}

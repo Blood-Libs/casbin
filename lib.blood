@@ -1,0 +1,14 @@
+/// `casbin` — Pure Blood PERM Authorization Engine (ACL, RBAC, Multi-Tenant Domains, ABAC).
+///
+/// Zero capabilities (`caps: []`), zero `unsafe`, freestanding `wasm32-unknown-unknown` compatible.
+///
+/// Quick start:
+/// ```blood
+/// let e = casbin.Enforcer.from_str(model_conf, policy_csv)?
+/// let allowed = e.enforce(["alice", "data1", "read"])?
+/// let (ok, rule) = e.enforce_ex(["alice", "data2", "write"])?
+/// ```
+namespace casbin
+
+/// Package version constant.
+pub const VERSION: str = "0.1.0"

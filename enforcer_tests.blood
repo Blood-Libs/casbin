@@ -1,0 +1,1015 @@
+/// Comprehensive Enforcer integration tests ported from `apache/casbin-rs/examples` and `src/enforcer.rs`.
+namespace casbin
+
+priv fn basic_model_conf() -> str {
+"""
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+"""
+}
+
+priv fn rbac_model_conf() -> str {
+"""
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act
+
+[role_definition]
+g = _, _
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+"""
+}
+
+test "basic acl model" {
+    let policy: str = """
+p, alice, data1, read
+p, bob, data2, write
+"""
+    let e: Enforcer = Enforcer.from_str(basic_model_conf(), policy)?
+    assert e.enforce(["alice", "data1", "read"])?
+    assert !e.enforce(["alice", "data1", "write"])?
+    assert !e.enforce(["alice", "data2", "read"])?
+    assert !e.enforce(["alice", "data2", "write"])?
+    assert !e.enforce(["bob", "data1", "read"])?
+    assert !e.enforce(["bob", "data1", "write"])?
+    assert !e.enforce(["bob", "data2", "read"])?
+    assert e.enforce(["bob", "data2", "write"])?
+
+    // Request arity mismatch returns error
+    let bad_req: Result<bool, CasbinError> = try e.enforce(["alice", "data1"])
+    assert bad_req.is_err()
+
+    // Disabling enforcer allows everything
+    e.enable_enforce(false)
+    assert e.enforce(["mallory", "secret", "delete"])?
+    e.enable_enforce(true)
+    assert !e.enforce(["mallory", "secret", "delete"])?
+}
+
+test "basic model with root superuser and empty policy" {
+    let conf: str = """
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act || r.sub == "root" # root is the super user
+"""
+    let e: Enforcer = Enforcer.from_str(conf, "p, alice, data1, read\n")?
+    assert e.enforce(["alice", "data1", "read"])?
+    assert !e.enforce(["alice", "data2", "read"])?
+    assert e.enforce(["root", "data2", "write"])?
+
+    // Root still allowed when policy list is completely empty
+    let empty_e: Enforcer = Enforcer.from_str(conf, "")?
+    assert empty_e.enforce(["root", "anything", "write"])?
+    assert !empty_e.enforce(["alice", "data1", "read"])?
+}
+
+test "basic without resources and without users" {
+    let no_res_conf: str = """
+[request_definition]
+r = sub, act
+[policy_definition]
+p = sub, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && r.act == p.act
+"""
+    let e1: Enforcer = Enforcer.from_str(no_res_conf, "p, alice, read\np, bob, write\n")?
+    assert e1.enforce(["alice", "read"])?
+    assert !e1.enforce(["alice", "write"])?
+    assert e1.enforce(["bob", "write"])?
+
+    let no_usr_conf: str = """
+[request_definition]
+r = obj, act
+[policy_definition]
+p = obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.obj == p.obj && r.act == p.act
+"""
+    let e2: Enforcer = Enforcer.from_str(no_usr_conf, "p, data1, read\np, data2, write\n")?
+    assert e2.enforce(["data1", "read"])?
+    assert !e2.enforce(["data1", "write"])?
+    assert e2.enforce(["data2", "write"])?
+}
+
+test "rbac standard multiline in_op and hierarchy" {
+    let policy: str = """
+p, alice, data1, read
+p, bob, data2, write
+p, data2_admin, data2, read
+p, data2_admin, data2, write
+g, alice, data2_admin
+"""
+    let e: Enforcer = Enforcer.from_str(rbac_model_conf(), policy)?
+    assert e.enforce(["alice", "data1", "read"])?
+    assert !e.enforce(["alice", "data1", "write"])?
+    assert e.enforce(["alice", "data2", "read"])?
+    assert e.enforce(["alice", "data2", "write"])?
+    assert !e.enforce(["bob", "data1", "read"])?
+    assert e.enforce(["bob", "data2", "write"])?
+
+    // Multi-line matcher continuation
+    let ml_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj \\
+ && r.act == p.act
+"""
+    let ml_e: Enforcer = Enforcer.from_str(ml_conf, policy)?
+    assert ml_e.enforce(["alice", "data2", "write"])?
+    assert !ml_e.enforce(["bob", "data2", "read"])?
+
+    // `in` operator with [...] and (...)
+    let in_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act || r.obj in ["data2", "data3"]
+"""
+    let in_e: Enforcer = Enforcer.from_str(in_conf, policy)?
+    assert in_e.enforce(["carol", "data2", "read"])?
+    assert in_e.enforce(["carol", "data3", "delete"])?
+    assert !in_e.enforce(["carol", "data1", "read"])?
+
+    // Tuple syntax `in ("data2", "data3")`
+    assert in_e.enforce_with_matcher("r.obj in (\"data2\", \"data3\")", ["carol", "data3", "read"])?
+    assert !in_e.enforce_with_matcher("r.obj in (\"data2\", \"data3\")", ["carol", "data1", "read"])?
+
+    // Multi-level hierarchy
+    let hier_policy: str = """
+p, alice, data1, read
+p, bob, data2, write
+p, data1_admin, data1, read
+p, data1_admin, data1, write
+p, data2_admin, data2, read
+p, data2_admin, data2, write
+g, alice, admin
+g, admin, data1_admin
+g, admin, data2_admin
+"""
+    let he: Enforcer = Enforcer.from_str(rbac_model_conf(), hier_policy)?
+    assert he.enforce(["alice", "data1", "write"])?
+    assert he.enforce(["alice", "data2", "read"])?
+    assert he.enforce(["alice", "data2", "write"])?
+    assert !he.enforce(["bob", "data1", "read"])?
+}
+
+test "rbac with resource roles and isolated role managers" {
+    let conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
+"""
+    let policy: str = """
+p, alice, data1, read
+p, bob, data2, write
+p, data_group_admin, data_group, write
+g, alice, data_group_admin
+g2, data1, data_group
+g2, data2, data_group
+g2, eve, data_group_admin
+"""
+    let e: Enforcer = Enforcer.from_str(conf, policy)?
+    assert e.enforce(["alice", "data1", "read"])?
+    assert e.enforce(["alice", "data1", "write"])?
+    assert e.enforce(["alice", "data2", "write"])?
+    assert !e.enforce(["alice", "data2", "read"])?
+    assert e.enforce(["bob", "data2", "write"])?
+
+    // `g2, eve, data_group_admin` must NOT leak into `g`!
+    assert !e.enforce(["eve", "data_group", "write"])?
+    assert !e.has_role_for_user("eve", "data_group_admin", .None)
+
+    assert e.add_named_grouping_policy("g2", ["mallory", "data_group_admin"])
+    assert !e.enforce(["mallory", "data_group", "write"])?
+    assert !e.has_role_for_user("mallory", "data_group_admin", .None)
+    let Some(g2_rm) = e.get_role_manager_view("g2") else { assert false; return }
+    assert g2_rm.has_link("mallory", "data_group_admin", .None)
+}
+
+test "rbac with domains multi-tenant and pattern domains" {
+    let conf: str = """
+[request_definition]
+r = sub, dom, obj, act
+[policy_definition]
+p = sub, dom, obj, act
+[role_definition]
+g = _, _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.obj == p.obj && r.act == p.act
+"""
+    let policy: str = """
+p, admin, domain1, data1, read
+p, admin, domain1, data1, write
+p, admin, domain2, data2, read
+p, admin, domain2, data2, write
+g, alice, admin, domain1
+g, bob, admin, domain2
+"""
+    let e: Enforcer = Enforcer.from_str(conf, policy)?
+    assert e.enforce(["alice", "domain1", "data1", "read"])?
+    assert e.enforce(["alice", "domain1", "data1", "write"])?
+    assert !e.enforce(["alice", "domain1", "data2", "read"])?
+    assert !e.enforce(["alice", "domain2", "data2", "read"])?
+    assert !e.enforce(["bob", "domain1", "data1", "read"])?
+    assert e.enforce(["bob", "domain2", "data2", "read"])?
+    assert e.enforce(["bob", "domain2", "data2", "write"])?
+
+    // Filtered domain load
+    let filt: PolicyFilter = PolicyFilter.new(["", "domain1"], ["", "", "domain1"])
+    let fe: Enforcer = Enforcer.from_filtered_str(conf, policy, filt)?
+    assert fe.enforce(["alice", "domain1", "data1", "read"])?
+    assert !fe.enforce(["bob", "domain2", "data2", "read"])?
+
+    // Pattern domain (`g, alice, admin, *`)
+    let pat_policy: str = """
+p, admin, domain1, data1, read
+p, admin, domain1, data1, write
+p, admin, domain2, data2, read
+p, admin, domain2, data2, write
+g, alice, admin, *
+g, bob, admin, domain2
+"""
+    let pe: Enforcer = Enforcer.from_str(conf, pat_policy)?
+    pe.set_domain_matching_fn("g", .Some(key_match))
+    assert pe.enforce(["alice", "domain1", "data1", "read"])?
+    assert pe.enforce(["alice", "domain2", "data2", "write"])?
+    assert !pe.enforce(["bob", "domain1", "data1", "read"])?
+    assert pe.enforce(["bob", "domain2", "data2", "read"])?
+}
+
+test "rbac with pattern role matching on g2" {
+    let conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && g2(r.obj, p.obj) && regexMatch(r.act, p.act)
+"""
+    let policy: str = """
+p, alice, /pen/1, GET
+p, alice, /pen2/1, GET
+p, book_admin, book_group, GET
+p, pen_admin, pen_group, GET
+g, alice, book_admin
+g, bob, pen_admin
+g2, /book/:id, book_group
+g2, /pen/:id, pen_group
+"""
+    let e: Enforcer = Enforcer.from_str(conf, policy)?
+    e.set_role_matching_fn("g2", .Some(key_match2))
+    assert e.enforce(["alice", "/book/1", "GET"])?
+    assert e.enforce(["alice", "/book/2", "GET"])?
+    assert e.enforce(["alice", "/pen/1", "GET"])?
+    assert !e.enforce(["alice", "/pen/2", "GET"])?
+    assert e.enforce(["bob", "/pen/1", "GET"])?
+    assert e.enforce(["bob", "/pen/2", "GET"])?
+    assert !e.enforce(["bob", "/book/1", "GET"])?
+}
+
+test "rbac with deny override and not-deny effects" {
+    let deny_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+"""
+    let policy: str = """
+p, alice, data1, read, allow
+p, bob, data2, write, allow
+p, data2_admin, data2, read, allow
+p, data2_admin, data2, write, allow
+p, alice, data2, write, deny
+g, alice, data2_admin
+"""
+    let e: Enforcer = Enforcer.from_str(deny_conf, policy)?
+    assert e.enforce(["alice", "data1", "read"])?
+    assert e.enforce(["alice", "data2", "read"])?
+    // Explicitly denied even though data2_admin allows it
+    assert !e.enforce(["alice", "data2", "write"])?
+    assert e.enforce(["bob", "data2", "write"])?
+
+    let ex_deny: (bool, Vec<str>) = e.enforce_ex(["alice", "data2", "write"])?
+    assert !ex_deny.0
+    assert ex_deny.1 == ["alice", "data2", "write", "deny"]
+
+    // `!some(where (p.eft == deny))` allows everything not explicitly denied
+    let not_deny_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft
+[role_definition]
+g = _, _
+[policy_effect]
+e = !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+"""
+    let nde: Enforcer = Enforcer.from_str(not_deny_conf, policy)?
+    assert nde.enforce(["alice", "data1", "read"])?
+    assert nde.enforce(["alice", "data1", "write"])?
+    assert !nde.enforce(["alice", "data2", "write"])?
+    assert nde.enforce(["stranger", "anything", "read"])?
+}
+
+test "priority model explicit priority and indeterminate" {
+    let conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft
+[role_definition]
+g = _, _
+[policy_effect]
+e = priority(p.eft) || deny
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+"""
+    let policy: str = """
+p, alice, data1, read, allow
+p, data1_deny_group, data1, read, deny
+p, data1_deny_group, data1, write, deny
+p, alice, data1, write, allow
+g, alice, data1_deny_group
+p, data2_allow_group, data2, read, allow
+p, bob, data2, read, deny
+p, bob, data2, write, deny
+g, bob, data2_allow_group
+"""
+    let e: Enforcer = Enforcer.from_str(conf, policy)?
+    let r1: (bool, Vec<str>) = e.enforce_ex(["alice", "data1", "read"])?
+    assert r1.0 && r1.1 == ["alice", "data1", "read", "allow"]
+
+    let r2: (bool, Vec<str>) = e.enforce_ex(["alice", "data1", "write"])?
+    assert !r2.0 && r2.1 == ["data1_deny_group", "data1", "write", "deny"]
+
+    let r3: (bool, Vec<str>) = e.enforce_ex(["bob", "data2", "read"])?
+    assert r3.0 && r3.1 == ["data2_allow_group", "data2", "read", "allow"]
+
+    let r4: (bool, Vec<str>) = e.enforce_ex(["bob", "data2", "write"])?
+    assert !r4.0 && r4.1 == ["bob", "data2", "write", "deny"]
+
+    // Indeterminate policy does not allow
+    let ind_e: Enforcer = Enforcer.from_str(conf, "p, alice, data1, read, indeterminate\n")?
+    assert !ind_e.enforce(["alice", "data1", "read"])?
+
+    // Explicit integer `priority` column (smaller number wins)
+    let exp_prio_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = priority, sub, obj, act, eft
+[role_definition]
+g = _, _
+[policy_effect]
+e = priority(p.eft) || deny
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+"""
+    let exp_prio_pol: str = """
+p, 10, data1_group, data1, read, deny
+p, 1, alice, data1, read, allow
+g, alice, data1_group
+"""
+    let pe: Enforcer = Enforcer.from_str(exp_prio_conf, exp_prio_pol)?
+    assert pe.enforce(["alice", "data1", "read"])?
+    assert !pe.enforce(["data1_group", "data1", "read"])?
+}
+
+test "subject priority model with multi-section and cyclic roles" {
+    let conf: str = """
+[request_definition]
+r = sub, obj, act
+r2 = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft
+p2 = sub, obj, act, eft
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+e2 = subjectPriority(p.eft) || deny
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+m2 = g(r2.sub, p2.sub) && r2.obj == p2.obj && r2.act == p2.act
+"""
+    let pol: str = """
+p2, admin, data1, read, allow
+p2, alice, data1, read, deny
+g, alice, admin
+"""
+    let e: Enforcer = Enforcer.from_str(conf, pol)?
+    let ctx2: EnforceContext = EnforceContext.new("2")
+    // `alice` is deeper in hierarchy than `admin`, so `alice` deny overrides `admin` allow!
+    assert !e.enforce_with_context(ctx2, ["alice", "data1", "read"])?
+    assert e.enforce_with_context(ctx2, ["admin", "data1", "read"])?
+
+    // Subject priority with cyclic roles must terminate cleanly
+    let sp_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft
+[role_definition]
+g = _, _
+[policy_effect]
+e = subjectPriority(p.eft) || deny
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+"""
+    let cyc_pol: str = """
+p, r1, data1, read, deny
+p, alice, data1, read, allow
+p, r3, data1, read, allow
+g, alice, r1
+g, r1, r2
+g, r2, r1
+g, r2, r3
+"""
+    let ce: Enforcer = Enforcer.from_str(sp_conf, cyc_pol)?
+    let det: Result<(), CasbinError> = try ce.detect_cycles()
+    assert det.is_err()
+    assert ce.enforce(["alice", "data1", "read"])?
+    assert !ce.enforce(["r1", "data1", "read"])?
+}
+
+test "multi_section model with EnforceContext" {
+    let conf: str = """
+[request_definition]
+r = sub, act, obj
+r2 = sub, act
+[policy_definition]
+p = sub, act, obj
+p2 = sub, act
+[role_definition]
+g = _, _
+g2 = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+e2 = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && g(p.act, r.act) && r.obj == p.obj
+m2 = r2.sub == p2.sub && g(p2.act, r2.act)
+"""
+    let pol: str = """
+p, alice , admin, project1
+p, bob , user, project2
+p2, james, execute
+g, admin, read
+g, admin, write
+g, user, read
+"""
+    let e: Enforcer = Enforcer.from_str(conf, pol)?
+    assert e.enforce(["alice", "read", "project1"])?
+    assert e.enforce(["alice", "write", "project1"])?
+    assert !e.enforce(["bob", "write", "project2"])?
+    assert e.enforce(["bob", "read", "project2"])?
+
+    let ctx2: EnforceContext = EnforceContext.new("2")
+    assert e.enforce_with_context(ctx2, ["james", "execute"])?
+    assert !e.enforce_with_context(ctx2, ["james", "read"])?
+}
+
+test "abac structured attributes json and eval rules" {
+    // Pure ABAC without policy rows
+    let abac_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == r.obj.owner
+"""
+    let e: Enforcer = Enforcer.from_str(abac_conf, "")?
+    let doc1: Value = Value.object().with_field("owner", Value.str("alice"))
+    let doc2: Value = Value.from_json("{\"owner\": \"bob\", \"meta\": {\"tier\": 3}}")?
+    assert e.enforce_values([Value.str("alice"), doc1.clone(), Value.str("read")])?
+    assert !e.enforce_values([Value.str("bob"), doc1, Value.str("read")])?
+    assert e.enforce_values([Value.str("bob"), doc2.clone(), Value.str("write")])?
+
+    // Nested ABAC attribute expression via enforce_with_matcher_values
+    assert e.enforce_with_matcher_values(
+        "r.sub == r.obj.owner && r.obj.meta.tier >= 3",
+        [Value.str("bob"), doc2, Value.str("read")],
+    )?
+
+    // ABAC policy rules using `eval(p.sub_rule)` (upstream test_policy_abac1)
+    let eval_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub_rule, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = eval(p.sub_rule) && r.obj == p.obj && r.act == p.act
+"""
+    let ee: Enforcer = Enforcer.from_str(eval_conf, "p, r.sub.age > 18 && r.sub.active == true, /data1, read\n")?
+    let alice: Value = Value.from_json("{\"name\": \"alice\", \"age\": 16, \"active\": true}")?
+    let bob: Value = Value.from_json("{\"name\": \"bob\", \"age\": 19, \"active\": true}")?
+    let carol: Value = Value.from_json("{\"name\": \"carol\", \"age\": 25, \"active\": false}")?
+    assert !ee.enforce_values([alice, Value.str("/data1"), Value.str("read")])?
+    assert ee.enforce_values([bob, Value.str("/data1"), Value.str("read")])?
+    assert !ee.enforce_values([carol, Value.str("/data1"), Value.str("read")])?
+
+    // Upstream test_policy_abac2: `(g(r.sub, p.sub) || eval(p.sub) == true) && r.act == p.act`
+    let eval2_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = (g(r.sub, p.sub) || eval(p.sub) == true) && r.act == p.act
+"""
+    let e2: Enforcer = Enforcer.from_str(eval2_conf, "")?
+    assert e2.add_policy(["\"admin\"", "post", "write"])
+    assert e2.add_policy(["r.sub == r.obj.author", "post", "write"])
+    assert e2.add_grouping_policy(["alice", "\"admin\""])
+
+    let post: Value = Value.object().with_field("author", Value.str("bob"))
+    assert e2.enforce_values([Value.str("alice"), post.clone(), Value.str("write")])?
+    assert e2.enforce_values([Value.str("bob"), post.clone(), Value.str("write")])?
+    assert !e2.enforce_values([Value.str("carol"), post, Value.str("write")])?
+}
+
+test "enforcer with keyMatch ipMatch globMatch regexMatch and error reporting" {
+    let km_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && keyMatch(r.obj, p.obj) && regexMatch(r.act, p.act)
+"""
+    let km_pol: str = """
+p, alice, /alice_data/*, GET
+p, alice, /alice_data/resource1, POST
+p, bob, /alice_data/resource2, GET
+p, bob, /bob_data/*, POST
+p, cathy, /cathy_data, (GET)|(POST)
+"""
+    let e: Enforcer = Enforcer.from_str(km_conf, km_pol)?
+    assert e.enforce(["alice", "/alice_data/123", "GET"])?
+    assert e.enforce(["alice", "/alice_data/resource1", "POST"])?
+    assert !e.enforce(["alice", "/alice_data/resource2", "POST"])?
+    assert e.enforce(["bob", "/bob_data/resource1", "POST"])?
+    assert e.enforce(["cathy", "/cathy_data", "GET"])?
+    assert e.enforce(["cathy", "/cathy_data", "POST"])?
+    assert !e.enforce(["cathy", "/cathy_data", "DELETE"])?
+
+    // IP match model
+    let ip_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = ipMatch(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+"""
+    let ip_pol: str = """
+p, 192.168.2.0/24, data1, read
+p, 10.0.0.0/16, data2, write
+p, 2001:db8::/32, data3, read
+"""
+    let ipe: Enforcer = Enforcer.from_str(ip_conf, ip_pol)?
+    assert ipe.enforce(["192.168.2.123", "data1", "read"])?
+    assert !ipe.enforce(["192.168.0.123", "data1", "read"])?
+    assert ipe.enforce(["10.0.0.5", "data2", "write"])?
+    assert ipe.enforce(["2001:db8::42", "data3", "read"])?
+    // Invalid IP in request must return error
+    let bad_ip: Result<bool, CasbinError> = try ipe.enforce(["I am alice", "data1", "read"])
+    assert bad_ip.is_err()
+
+    // Invalid regex in policy must return error
+    let err_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && regexMatch(r.obj, p.obj) && globMatch(r.act, p.act)
+"""
+    let ee: Enforcer = Enforcer.from_str(err_conf, "p, alice, data(, read\n")?
+    let bad_re: Result<bool, CasbinError> = try ee.enforce(["alice", "data1", "read"])
+    assert bad_re.is_err()
+}
+
+priv fn custom_key_match(args: [Value]) -> Value {
+    if args.len != 2u64 { return Value.bool(false) }
+    Value.bool(key_match(Value.to_text(args[0u64]), Value.to_text(args[1u64])))
+}
+
+priv fn custom_between(args: [Value]) -> Value {
+    if args.len != 3u64 { return Value.bool(false) }
+    let v: i64 = Value.as_int(args[0u64]) ?? 0
+    let lo: i64 = Value.as_int(args[1u64]) ?? 0
+    let hi: i64 = Value.as_int(args[2u64]) ?? 0
+    Value.bool(v >= lo && v <= hi)
+}
+
+test "custom functions arithmetic batch_enforce and enforce_ex_all" {
+    let conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && keyMatchCustom(r.obj, p.obj) && regexMatch(r.act, p.act)
+"""
+    let e: Enforcer = Enforcer.from_str(conf, "p, alice, /api/*, GET\np, bob, /admin/*, POST\n")?
+    e.add_function("keyMatchCustom", custom_key_match)
+    e.add_function("between", custom_between)
+
+    let batch: Vec<Vec<str>> = [
+        ["alice", "/api/users", "GET"],
+        ["alice", "/api/users", "POST"],
+        ["bob", "/admin/panel", "POST"],
+    ]
+    let results: Vec<bool> = e.batch_enforce(batch.view_of())?
+    assert results == [true, false, true]
+
+    // Arithmetic & custom function via enforce_with_matcher_values
+    assert e.enforce_with_matcher_values(
+        "between(r.sub.score + 5 * 2, 15, 25)",
+        [Value.object().with_field("score", Value.int(10)), Value.str("x"), Value.str("y")],
+    )?
+    assert !e.enforce_with_matcher_values(
+        "between(r.sub.score + 5 * 2, 15, 25)",
+        [Value.object().with_field("score", Value.int(2)), Value.str("x"), Value.str("y")],
+    )?
+
+    // enforce_ex_all returns every matching allow rule under AllowAndDeny
+    let ad_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act, eft
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+"""
+    let ad_pol: str = """
+p, r2, data1, read, allow
+p, alice, data1, read, allow
+p, r1, data1, read, allow
+p, r1, data2, read, deny
+p, alice, data2, read, allow
+g, alice, r1
+g, alice, r2
+"""
+    let ade: Enforcer = Enforcer.from_str(ad_conf, ad_pol)?
+    let all_ok: (bool, Vec<Vec<str>>) = ade.enforce_ex_all(["alice", "data1", "read"])?
+    assert all_ok.0
+    assert all_ok.1 == [
+        ["r2", "data1", "read", "allow"],
+        ["alice", "data1", "read", "allow"],
+        ["r1", "data1", "read", "allow"],
+    ]
+    let all_deny: (bool, Vec<Vec<str>>) = ade.enforce_ex_all(["alice", "data2", "read"])?
+    assert !all_deny.0
+    assert all_deny.1 == [["r1", "data2", "read", "deny"]]
+}
+
+test "rbac management api full lifecycle" {
+    let policy: str = """
+p, alice, data1, read
+p, bob, data2, write
+p, data2_admin, data2, read
+p, data2_admin, data2, write
+g, alice, data2_admin
+"""
+    let e: Enforcer = Enforcer.from_str(rbac_model_conf(), policy)?
+
+    assert e.get_roles_for_user("alice", .None) == ["data2_admin"]
+    assert e.get_roles_for_user("bob", .None).is_empty()
+    assert e.get_users_for_role("data2_admin", .None) == ["alice"]
+    assert e.has_role_for_user("alice", "data2_admin", .None)
+    assert !e.has_role_for_user("alice", "data1_admin", .None)
+
+    assert e.add_role_for_user("alice", "data1_admin", .None)
+    let r_alice: Vec<str> = e.get_roles_for_user("alice", .None)
+    r_alice.sort()
+    assert r_alice == ["data1_admin", "data2_admin"]
+
+    assert e.delete_role_for_user("alice", "data1_admin", .None)
+    assert e.get_roles_for_user("alice", .None) == ["data2_admin"]
+
+    // Implicit roles & permissions
+    assert e.add_role_for_user("data2_admin", "super_admin", .None)
+    assert e.add_permission_for_user("super_admin", ["data3", "delete"])
+    assert e.has_permission_for_user("super_admin", ["data3", "delete"])
+
+    let imp_roles: Vec<str> = e.get_implicit_roles_for_user("alice", .None)
+    imp_roles.sort()
+    assert imp_roles == ["data2_admin", "super_admin"]
+
+    let imp_perms: Vec<Vec<str>> = e.get_implicit_permissions_for_user("alice", .None)
+    assert imp_perms.len() == 4u64
+    assert e.enforce(["alice", "data3", "delete"])?
+
+    let imp_users: Vec<str> = e.get_implicit_users_for_permission(["data2", "write"])?
+    imp_users.sort()
+    assert imp_users == ["alice", "bob"]
+
+    // Delete user & delete role
+    assert e.delete_role("data2_admin")
+    assert !e.enforce(["alice", "data2", "read"])?
+    assert e.enforce(["alice", "data1", "read"])?
+
+    assert e.delete_user("alice")
+    assert !e.enforce(["alice", "data1", "read"])?
+
+    // Clear policy also clears role links
+    assert e.add_role_for_user("bob", "super_admin", .None)
+    assert e.enforce(["bob", "data3", "delete"])?
+    e.clear_policy()
+    assert e.get_roles_for_user("bob", .None).is_empty()
+    assert e.add_policy(["super_admin", "data3", "delete"])
+    assert !e.enforce(["bob", "data3", "delete"])?
+}
+
+test "cycle detection on enforcer and live model matcher update" {
+    let cyc_policy: str = """
+p, alice, data1, read
+p, data2_admin, data2, read
+g, alice, data2_admin
+g, data2_admin, super_admin
+g, super_admin, alice
+"""
+    let e: Enforcer = Enforcer.from_str(rbac_model_conf(), cyc_policy)?
+    let res: Result<(), CasbinError> = try e.detect_cycles()
+    match res {
+        .Err(.CycleDetected { cycle }) => {
+            assert cycle == "alice -> data2_admin -> super_admin -> alice"
+        },
+        _ => assert false,
+    }
+    // Enforcing on cyclic graph still terminates and succeeds
+    assert e.enforce(["alice", "data2", "read"])?
+    assert !e.enforce(["alice", "data2", "write"])?
+
+    // Updating matcher directly on `e.model` takes effect automatically
+    let be: Enforcer = Enforcer.from_str(basic_model_conf(), "p, alice, data1, read\n")?
+    assert !be.enforce(["alice", "data1", "write"])?
+    assert be.model.add_def("m", "m", "r.sub == p.sub && r.obj == p.obj")
+    assert be.enforce(["alice", "data1", "write"])?
+    assert !be.enforce(["alice", "data2", "write"])?
+}
+
+test "enforcer keyMatch2 keyMatch3 keyMatch4 keyMatch5 and globMatch models" {
+    let km2_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && keyMatch2(r.obj, p.obj) && regexMatch(r.act, p.act)
+"""
+    let km2_pol: str = """
+p, alice, /alice_data/:resource, GET
+p, alice, /alice_data2/:id/using/:resId, GET
+"""
+    let e2: Enforcer = Enforcer.from_str(km2_conf, km2_pol)?
+    assert e2.enforce(["alice", "/alice_data/hello", "GET"])?
+    assert !e2.enforce(["alice", "/alice_data/hello/sub", "GET"])?
+    assert e2.enforce(["alice", "/alice_data2/123/using/456", "GET"])?
+    assert !e2.enforce(["alice", "/alice_data2/123/using/456", "POST"])?
+
+    let km4_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && keyMatch4(r.obj, p.obj) && r.act == p.act
+"""
+    let e4: Enforcer = Enforcer.from_str(km4_conf, "p, alice, /parent/{id}/child/{id}, read\n")?
+    assert e4.enforce(["alice", "/parent/42/child/42", "read"])?
+    assert !e4.enforce(["alice", "/parent/42/child/99", "read"])?
+
+    let km5_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && keyMatch5(r.obj, p.obj) && r.act == p.act
+"""
+    let e5: Enforcer = Enforcer.from_str(km5_conf, "p, alice, /api/{ver}/*, GET\n")?
+    assert e5.enforce(["alice", "/api/v1/items?limit=10", "GET"])?
+    assert !e5.enforce(["alice", "/other/v1/items?limit=10", "GET"])?
+
+    let gm_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = r.sub == p.sub && globMatch(r.obj, p.obj) && r.act == p.act
+"""
+    let eg: Enforcer = Enforcer.from_str(gm_conf, "p, alice, /docs/*.md, read\np, bob, /repo/**, read\n")?
+    assert eg.enforce(["alice", "/docs/readme.md", "read"])?
+    assert !eg.enforce(["alice", "/docs/sub/readme.md", "read"])?
+    assert eg.enforce(["bob", "/repo/a/b/c.txt", "read"])?
+}
+
+test "rbac wildcard role hierarchy with domains and auto domain keyMatch" {
+    let basic_role_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub, obj, act
+[role_definition]
+g = _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && regexMatch(r.act, p.act)
+"""
+    let basic_role_pol: str = """
+p, book_admin, /book/1, GET
+p, pen_admin, /pen/1, GET
+g, *, book_admin
+g, *, pen_admin
+"""
+    let e: Enforcer = Enforcer.from_str(basic_role_conf, basic_role_pol)?
+    e.set_role_matching_fn("g", .Some(key_match))
+    assert e.enforce(["alice", "/book/1", "GET"])?
+    assert e.enforce(["bob", "/pen/1", "GET"])?
+    assert !e.enforce(["bob", "/pen/1", "POST"])?
+
+    // Hierarchy with domains + auto-detected `keyMatch(r.dom, p.dom)`
+    let dom_km_conf: str = """
+[request_definition]
+r = sub, dom, obj, act
+[policy_definition]
+p = sub, dom, obj, act
+[role_definition]
+g = _, _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub, r.dom) && keyMatch(r.dom, p.dom) && r.obj == p.obj && r.act == p.act
+"""
+    let dom_hier_pol: str = """
+p, role:reader, domain1, data1, read
+p, role:writer, domain1, data1, write
+p, role:auditor, domain*, data9, read
+g, role:global_admin, role:reader, domain1
+g, role:global_admin, role:writer, domain1
+g, alice, role:global_admin, domain1
+g, bob, role:auditor, domain*
+"""
+    let de: Enforcer = Enforcer.from_str(dom_km_conf, dom_hier_pol)?
+    assert de.enforce(["alice", "domain1", "data1", "read"])?
+    assert de.enforce(["alice", "domain1", "data1", "write"])?
+    assert !de.enforce(["alice", "domain2", "data1", "read"])?
+    assert de.enforce(["bob", "domain1", "data9", "read"])?
+    assert de.enforce(["bob", "domain2", "data9", "read"])?
+    assert !de.enforce(["bob", "other", "data9", "read"])?
+}
+
+priv fn custom_fail_if_empty(args: [Value]) -> Result<Value, CasbinError> {
+    if args.len != 1u64 {
+        return .Err(CasbinError.MatcherError { message: "expected 1 arg" })
+    }
+    let s: str = Value.to_text(args[0u64])
+    if s.is_empty() {
+        return .Err(CasbinError.MatcherError { message: "empty argument forbidden" })
+    }
+    .Ok(Value.bool(true))
+}
+
+test "fallible custom function expression operators and eval depth guard" {
+    let e: Enforcer = Enforcer.from_str(basic_model_conf(), "p, alice, data1, read\n")?
+    e.add_fallible_function("nonEmpty", custom_fail_if_empty)
+
+    assert e.enforce_with_matcher("nonEmpty(r.sub) && r.sub == p.sub", ["alice", "data1", "read"])?
+    let err: Result<bool, CasbinError> = try e.enforce_with_matcher("nonEmpty(r.sub)", ["", "data1", "read"])
+    assert err.is_err()
+
+    // Float comparison, negation, division, modulo, string concat, list/object indexing
+    let sub: Value = Value.from_json("{\"score\": 9.5, \"tags\": [\"vip\", \"beta\"], \"dept\": {\"id\": 7}}")?
+    assert e.enforce_with_matcher_values(
+        "r.sub.score > 9 && -r.sub.dept.id == -7 && (10 / 2) == 5 && (10 % 3) == 1 && r.sub.tags[0] == \"vip\" && (\"a\" + \"b\") == \"ab\"",
+        [sub.clone(), Value.str("data1"), Value.str("read")],
+    )?
+    assert e.enforce_with_matcher_values(
+        "\"vip\" in r.sub.tags && \"id\" in r.sub.dept && \"ip\" in \"vip\"",
+        [sub, Value.str("data1"), Value.str("read")],
+    )?
+
+    // Division by zero returns MatcherError instead of trapping
+    let div0: Result<bool, CasbinError> = try e.enforce_with_matcher("(10 / 0) == 0", ["alice", "data1", "read"])
+    assert div0.is_err()
+
+    // Recursive `eval(p.sub)` is safely bounded by MAX_EVAL_DEPTH
+    let eval_conf: str = """
+[request_definition]
+r = sub, obj, act
+[policy_definition]
+p = sub_rule, obj, act
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = eval(p.sub_rule)
+"""
+    let re: Enforcer = Enforcer.from_str(eval_conf, "p, eval(p.sub_rule), data1, read\n")?
+    let loop_err: Result<bool, CasbinError> = try re.enforce(["alice", "data1", "read"])
+    assert loop_err.is_err()
+
+    // Management introspection helpers
+    let me: Enforcer = Enforcer.from_str(rbac_model_conf(), "p, alice, d1, read\np, bob, d2, write\ng, alice, admin\n")?
+    assert me.get_all_subjects() == ["alice", "bob"]
+    assert me.get_all_objects() == ["d1", "d2"]
+    assert me.get_all_actions() == ["read", "write"]
+    assert me.get_all_roles() == ["admin"]
+}

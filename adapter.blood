@@ -1,0 +1,291 @@
+/// In-memory CSV Policy Adapter: parsing, filtered loading, and RFC-style CSV export.
+namespace casbin
+
+/// Filter used by `load_filtered_policy_csv` to load a subset of `p` and `g` rules.
+pub struct PolicyFilter {
+    pub p: Vec<str>,
+    pub g: Vec<str>,
+}
+
+/// Creates an empty `PolicyFilter`.
+pub fn PolicyFilter.new(move p: Vec<str>, move g: Vec<str>) -> PolicyFilter {
+    PolicyFilter { p: move p, g: move g }
+}
+
+/// Internal result of parsing a single CSV field starting at `pos`.
+priv enum QuotedParse {
+    Value { value: str, next_pos: Option<u64> },
+    Unclosed,
+    NotQuoted,
+}
+
+/// Parses a quoted CSV field (`""` escapes a literal quote) starting at `bytes[start] == '"'`.
+priv fn parse_quoted_csv_field(line: str, start: u64) -> QuotedParse {
+    let bytes: [u8] = line
+    let n: u64 = bytes.len
+    if start >= n || bytes[start] != '"' {
+        return QuotedParse.NotQuoted
+    }
+    let out: str = ""
+    let seg_start: u64 = start + 1u64
+    let i: u64 = seg_start
+    while i < n {
+        if bytes[i] == '"' {
+            out.push(line[seg_start..i])
+            if i + 1u64 < n && bytes[i + 1u64] == '"' {
+                out.push("\"")
+                i += 2u64
+                seg_start = i
+                continue
+            }
+            // Check trailing characters after closing quote.
+            let after: u64 = i + 1u64
+            while after < n && is_ws(bytes[after]) {
+                after += 1u64
+            }
+            if after == n {
+                return QuotedParse.Value { value: move out, next_pos: .None }
+            }
+            if bytes[after] == ',' {
+                return QuotedParse.Value { value: move out, next_pos: .Some(after + 1u64) }
+            }
+            return QuotedParse.NotQuoted
+        }
+        i += 1u64
+    }
+    QuotedParse.Unclosed
+}
+
+/// Parses a single Casbin policy CSV line into fields, returning `.None` for empty/comment lines.
+/// Matches `casbin-rs` CSV semantics: handles quoted fields, escaped `""`, empty fields,
+/// whitespace trimming outside quotes, and unquoted expressions containing quotes.
+pub fn parse_csv_line(raw: str) -> Option<Vec<str>> {
+    let line: view str = trim_view(raw)
+    if line.is_empty() || line.starts_with("#") {
+        return .None
+    }
+    let bytes: [u8] = line
+    let n: u64 = bytes.len
+    let res: Vec<str> = Vec.new()
+    let pos: Option<u64> = .Some(0u64)
+
+    while pos is .Some(p) {
+        let cur: u64 = p
+        while cur < n && is_ws(bytes[cur]) {
+            cur += 1u64
+        }
+        match parse_quoted_csv_field(line, cur) {
+            .Value { value, next_pos } => {
+                res.push(move value)
+                pos = next_pos
+            },
+            .Unclosed => {
+                let end: u64 = n
+                while end > cur && is_ws(bytes[end - 1u64]) { end -= 1u64 }
+                res.push(line[cur..end].clone())
+                pos = .None
+            },
+            .NotQuoted => {
+                let comma: Option<u64> = .None
+                let j: u64 = cur
+                while j < n {
+                    if bytes[j] == ',' {
+                        comma = .Some(j)
+                        break
+                    }
+                    j += 1u64
+                }
+                match comma {
+                    .Some(cpos) => {
+                        let end: u64 = cpos
+                        while end > cur && is_ws(bytes[end - 1u64]) { end -= 1u64 }
+                        res.push(line[cur..end].clone())
+                        pos = .Some(cpos + 1u64)
+                    },
+                    .None => {
+                        let end: u64 = n
+                        while end > cur && is_ws(bytes[end - 1u64]) { end -= 1u64 }
+                        res.push(line[cur..end].clone())
+                        pos = .None
+                    },
+                }
+            },
+        }
+    }
+    .Some(move res)
+}
+
+/// Returns `true` if `field` requires CSV double-quoting on export.
+priv fn needs_csv_quoting(field: str) -> bool {
+    let bytes: [u8] = field
+    let n: u64 = bytes.len
+    if n == 0u64 { return false }
+    if is_ws(bytes[0u64]) || is_ws(bytes[n - 1u64]) { return true }
+    for i in 0u64..n {
+        let b: u8 = bytes[i]
+        if b == ',' || b == '"' || b == '\n' || b == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+/// Appends one CSV-encoded field to `out`.
+priv fn push_csv_field(mut out: str, field: str) {
+    if !needs_csv_quoting(field) {
+        out.push(field)
+        return
+    }
+    out.push("\"")
+    let bytes: [u8] = field
+    let seg_start: u64 = 0u64
+    for i in 0u64..bytes.len {
+        if bytes[i] == '"' {
+            out.push(field[seg_start..i])
+            out.push("\"\"")
+            seg_start = i + 1u64
+        }
+    }
+    out.push(field[seg_start..bytes.len])
+    out.push("\"")
+}
+
+/// Formats a policy `(ptype, rule)` as a single Casbin CSV line.
+pub fn format_csv_line(ptype: str, rule: [str]) -> str {
+    let out: str = ""
+    push_csv_field(mut out, ptype)
+    for i in 0u64..rule.len {
+        out.push(", ")
+        push_csv_field(mut out, rule[i])
+    }
+    out
+}
+
+/// Loads all policies from a CSV text into `model`, validating policy types.
+pub fn load_policy_csv(mut model: Model, csv_text: str) fails { CasbinError } {
+    let lines: Vec<str> = split_lines_raw(csv_text)
+    for i in 0u64..lines.len() {
+        let Some(tokens) = parse_csv_line(lines[i]) else { continue }
+        if tokens.is_empty() || tokens[0u64].is_empty() {
+            fail CasbinError.PolicyError { message: "missing policy type at line ${i + 1u64}" }
+        }
+        let ptype: str = tokens[0u64].clone()
+        let first: u8 = ptype.byte(0u64)
+        let sec: str = if first == 'p' {
+            "p"
+        } else if first == 'g' {
+            "g"
+        } else {
+            continue
+        }
+        let rule: Vec<str> = Vec.with_capacity(tokens.len() - 1u64)
+        for j in 1u64..tokens.len() {
+            rule.push(tokens[j].clone())
+        }
+        let _ = model.add_policy(sec, ptype, move rule)
+    }
+}
+
+/// Loads policies from `csv_text` matching `filter` into `model`.
+/// Returns `true` if any policy row was filtered out.
+pub fn load_filtered_policy_csv(mut model: Model, csv_text: str, filter: PolicyFilter) -> bool fails { CasbinError } {
+    let filtered_any: bool = false
+    let lines: Vec<str> = split_lines_raw(csv_text)
+    for i in 0u64..lines.len() {
+        let Some(tokens) = parse_csv_line(lines[i]) else { continue }
+        if tokens.is_empty() || tokens[0u64].is_empty() {
+            fail CasbinError.PolicyError { message: "missing policy type at line ${i + 1u64}" }
+        }
+        let ptype: str = tokens[0u64].clone()
+        let first: u8 = ptype.byte(0u64)
+        let sec: str = if first == 'p' {
+            "p"
+        } else if first == 'g' {
+            "g"
+        } else {
+            continue
+        }
+        let rule: Vec<str> = Vec.with_capacity(tokens.len() - 1u64)
+        for j in 1u64..tokens.len() {
+            rule.push(tokens[j].clone())
+        }
+        let filter_slice: [str] = if sec == "p" { filter.p.view_of() } else { filter.g.view_of() }
+        if rule_matches_filter(rule.view_of(), 0u64, filter_slice) {
+            let _ = model.add_policy(sec, ptype, move rule)
+        } else {
+            filtered_any = true
+        }
+    }
+    filtered_any
+}
+
+/// Exports all `p*` and `g*` policies in `model` as Casbin CSV text.
+pub fn export_policy_csv(model: Model) -> str {
+    let out: str = ""
+    let first_line: bool = true
+
+    let pkeys: [str] = model.p.keys_view()
+    let pvals: [Assertion] = model.p.values_view()
+    for i in 0u64..pkeys.len {
+        let ptype: view str = pkeys[i]
+        let ast: view Assertion = pvals[i]
+        for j in 0u64..ast.policy.len() {
+            if !first_line { out.push("\n") }
+            first_line = false
+            out.push(format_csv_line(ptype, ast.policy[j].view_of()))
+        }
+    }
+
+    let gkeys: [str] = model.g.keys_view()
+    let gvals: [Assertion] = model.g.values_view()
+    for i in 0u64..gkeys.len {
+        let ptype: view str = gkeys[i]
+        let ast: view Assertion = gvals[i]
+        for j in 0u64..ast.policy.len() {
+            if !first_line { out.push("\n") }
+            first_line = false
+            out.push(format_csv_line(ptype, ast.policy[j].view_of()))
+        }
+    }
+
+    out
+}
+
+/// In-memory CSV policy adapter storing policy text and filter status.
+pub struct CsvAdapter {
+    pub csv: str,
+    pub is_filtered: bool,
+}
+
+/// Creates an empty `CsvAdapter`.
+pub fn CsvAdapter.new() -> CsvAdapter {
+    CsvAdapter { csv: "", is_filtered: false }
+}
+
+/// Creates a `CsvAdapter` pre-populated with CSV policy text.
+pub fn CsvAdapter.from_str(csv: str) -> CsvAdapter {
+    CsvAdapter { csv: csv.clone(), is_filtered: false }
+}
+
+/// Loads all policies from the adapter into `model`.
+pub fn CsvAdapter.load_policy(a: CsvAdapter, mut model: Model) fails { CasbinError } {
+    load_policy_csv(mut model, a.csv)?
+}
+
+/// Loads filtered policies from the adapter into `model` and updates `a.is_filtered`.
+pub fn CsvAdapter.load_filtered_policy(mut a: CsvAdapter, mut model: Model, filter: PolicyFilter) fails { CasbinError } {
+    a.is_filtered = load_filtered_policy_csv(mut model, a.csv, filter)?
+}
+
+/// Serializes `model`'s policies back into `a.csv` and returns the CSV string.
+pub fn CsvAdapter.save_policy(mut a: CsvAdapter, model: Model) -> str {
+    let text: str = export_policy_csv(model)
+    a.csv = text.clone()
+    text
+}
+
+/// Clears the stored CSV policy text.
+pub fn CsvAdapter.clear(mut a: CsvAdapter) {
+    a.csv = ""
+    a.is_filtered = false
+}
