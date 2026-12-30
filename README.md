@@ -1,5 +1,7 @@
 # `casbin` — Pure Blood PERM Authorization Engine
 
+[![BloodPkg](https://bloodpkg.org/badge/blood-libs/casbin.svg)](https://bloodpkg.org/pkg/blood-libs/casbin/)
+
 A clean-room, performance-first implementation of **Casbin** (PERM: Policy, Effect, Request, Matchers) in pure **Blood `v0.0.26`**.
 
 - **Zero capabilities (`caps: []`)**, **0 `unsafe`**, zero FFI, freestanding `wasm32-unknown-unknown` & LLVM native compatible.
