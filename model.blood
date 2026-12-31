@@ -17,19 +17,32 @@ pub enum PolicyEffect {
 }
 
 /// ASCII whitespace predicate (`' '`, `'\t'`, `'\r'`, `'\n'`).
+@inline(always)
 priv fn is_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
 /// ASCII lowercase conversion for a single byte.
+@inline(always)
+@overflow(wrap)
 priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
 }
 
-/// Returns an ASCII-lowercased copy of `s`.
+/// Returns an ASCII-lowercased copy of `s` (zero heap allocation when already lowercase or `<= 23` bytes).
+@inline
 priv fn to_ascii_lower(s: str) -> str {
     let bytes: [u8] = s
     let n: u64 = bytes.len
+    let has_upper: bool = for i in 0u64..n {
+        let b: u8 = bytes[i]
+        if b >= 'A' && b <= 'Z' { break true }
+    } else {
+        false
+    }
+    if !has_upper {
+        return s.clone()
+    }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
     for i in 0u64..n {
         out.push_byte(ascii_lower_byte(bytes[i]))
@@ -38,6 +51,7 @@ priv fn to_ascii_lower(s: str) -> str {
 }
 
 /// Strips a leading UTF-8 BOM (`0xEF 0xBB 0xBF`) if present.
+@inline
 pub fn strip_utf8_bom(s: str) -> view str {
     let bytes: [u8] = s
     if bytes.len >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
@@ -89,6 +103,7 @@ pub fn remove_comment(s: str) -> str {
 }
 
 /// Trims leading ASCII whitespace, returning a borrowed view.
+@inline
 priv fn trim_start_view(s: str) -> view str {
     let bytes: [u8] = s
     let start: u64 = 0u64
@@ -99,6 +114,7 @@ priv fn trim_start_view(s: str) -> view str {
 }
 
 /// Trims trailing ASCII whitespace, returning a borrowed view.
+@inline
 priv fn trim_end_view(s: str) -> view str {
     let bytes: [u8] = s
     let end: u64 = bytes.len
@@ -109,6 +125,7 @@ priv fn trim_end_view(s: str) -> view str {
 }
 
 /// Trims leading and trailing ASCII whitespace, returning a borrowed view.
+@inline
 priv fn trim_view(s: str) -> view str {
     let bytes: [u8] = s
     let start: u64 = 0u64
@@ -140,27 +157,16 @@ priv fn remove_ini_inline_comment(line: str) -> str {
     }
 }
 
-/// Splits `s` into lines handling both `\r\n` and `\n`.
-priv fn split_lines_raw(s: str) -> Vec<str> {
-    let clean: view str = strip_utf8_bom(s)
-    let bytes: [u8] = clean
+/// Finds the end of the current line starting at `pos` inside `bytes` (zero-copy helper).
+@inline
+@overflow(wrap)
+priv fn scan_line_end(bytes: [u8], pos: u64) -> u64 {
     let n: u64 = bytes.len
-    let res: Vec<str> = Vec.new()
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
-        if bytes[i] == '\n' {
-            let end: u64 = if i > start && bytes[i - 1u64] == '\r' { i - 1u64 } else { i }
-            res.push(clean[start..end].clone())
-            start = i + 1u64
-        }
+    let i: u64 = pos
+    while i < n && bytes[i] != '\n' {
         i += 1u64
     }
-    if start < n {
-        let end: u64 = if bytes[n - 1u64] == '\r' { n - 1u64 } else { n }
-        res.push(clean[start..end].clone())
-    }
-    res
+    i
 }
 
 /// Parsed INI configuration used for Casbin `.conf` files.
@@ -208,18 +214,24 @@ pub fn Config.get(c: Config, path: str) -> Option<str> {
     }
 }
 
-/// Parses an INI/PERM configuration string, supporting `#`/`;` comments and `\` continuations.
+/// Parses an INI/PERM configuration string with zero-copy line scanning,
+/// supporting `#`/`;` comments and `\` continuations.
 pub fn Config.from_str(text: str) -> Config fails { CasbinError } {
     let cfg: Config = Config.new()
-    let lines: Vec<str> = split_lines_raw(text)
-    let n: u64 = lines.len()
+    let clean: view str = strip_utf8_bom(text)
+    let bytes: [u8] = clean
+    let n: u64 = bytes.len
     let section: str = ""
-    let i: u64 = 0u64
+    let pos: u64 = 0u64
+    let line_no: u64 = 0u64
 
-    while i < n {
-        let line_no: u64 = i + 1u64
-        let raw_trimmed: view str = trim_view(lines[i])
-        i += 1u64
+    while pos < n {
+        line_no += 1u64
+        let nl: u64 = scan_line_end(bytes, pos)
+        let trim_e: u64 = if nl > pos && bytes[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        let raw_trimmed: view str = trim_view(clean[pos..trim_e])
+        pos = if nl < n { nl + 1u64 } else { n }
+
         if raw_trimmed.is_empty() || raw_trimmed.starts_with("#") || raw_trimmed.starts_with(";") {
             continue
         }
@@ -232,9 +244,13 @@ pub fn Config.from_str(text: str) -> Config fails { CasbinError } {
         let acc: str = remove_ini_inline_comment(raw_trimmed)
         while acc.ends_with("\\") {
             acc = trim_end_view(acc[0u64..(acc.len() - 1u64)]).to_owned()
-            if i >= n { break }
-            let inner: view str = trim_view(lines[i])
-            i += 1u64
+            if pos >= n { break }
+            line_no += 1u64
+            let nl2: u64 = scan_line_end(bytes, pos)
+            let trim_e2: u64 = if nl2 > pos && bytes[nl2 - 1u64] == '\r' { nl2 - 1u64 } else { nl2 }
+            let inner: view str = trim_view(clean[pos..trim_e2])
+            pos = if nl2 < n { nl2 + 1u64 } else { n }
+
             if inner.is_empty() || inner.starts_with("#") || inner.starts_with(";") {
                 continue
             }
@@ -243,22 +259,14 @@ pub fn Config.from_str(text: str) -> Config fails { CasbinError } {
                 break
             }
             let cleaned: str = remove_ini_inline_comment(inner)
-            if !acc.is_empty() && !cleaned.is_empty() {
-                let last_b: u8 = acc.byte(acc.len() - 1u64)
-                let first_b: u8 = cleaned.byte(0u64)
-                // Preserve spacing only when needed so multi-line identifiers/operators stay clean.
-                if last_b != ' ' && first_b != ' ' && last_b != '\\' {
-                    // Notice upstream testini expects `r.sub==p.sub \` + `&&r.obj==p.obj` -> `r.sub==p.sub&&r.obj==p.obj`
-                    // while `r.obj == p.obj \` + `&& r.act == p.act` -> `r.obj == p.obj&& r.act == p.act` (both valid in lexer).
-                }
-            }
             acc.push(cleaned)
         }
 
         // Trim trailing whitespace and stray backslashes.
-        let end: u64 = acc.len()
+        let acc_bytes: [u8] = acc
+        let end: u64 = acc_bytes.len
         while end > 0u64 {
-            let b: u8 = acc.byte(end - 1u64)
+            let b: u8 = acc_bytes[end - 1u64]
             if is_ws(b) || b == '\\' {
                 end -= 1u64
             } else {
@@ -267,11 +275,11 @@ pub fn Config.from_str(text: str) -> Config fails { CasbinError } {
         }
         let final_line: view str = acc[0u64..end]
         let eq_idx: Option<u64> = try { .Some(final_line.find("=")?) } catch { NotFound {} => .None }
-        let Some(pos) = eq_idx else {
+        let Some(eq_pos) = eq_idx else {
             fail CasbinError.ConfigError { line: line_no, message: "expected 'key = value', found '${final_line}'" }
         }
-        let opt_key: str = trim_view(final_line[0u64..pos]).to_owned()
-        let opt_val: str = trim_view(final_line[(pos + 1u64)..final_line.len()]).to_owned()
+        let opt_key: str = trim_view(final_line[0u64..eq_pos]).to_owned()
+        let opt_val: str = trim_view(final_line[(eq_pos + 1u64)..final_line.len()]).to_owned()
         if opt_key.is_empty() {
             fail CasbinError.ConfigError { line: line_no, message: "empty option key" }
         }
@@ -286,6 +294,24 @@ pub fn Config.from_str(text: str) -> Config fails { CasbinError } {
 /// Normalizes a policy effect expression into a `PolicyEffect` enum.
 /// Accepts both `p.eft` and `p_eft` (and `p2.eft`, etc.) with flexible spacing.
 pub fn parse_policy_effect(raw: str) -> PolicyEffect fails { CasbinError } {
+    // Zero-allocation fast path for canonical standard Casbin effect strings.
+    let tv: view str = trim_view(raw)
+    if tv == "some(where (p.eft == allow))" || tv == "some(where (p_eft == allow))" {
+        return PolicyEffect.AllowOverride
+    }
+    if tv == "!some(where (p.eft == deny))" || tv == "!some(where (p_eft == deny))" {
+        return PolicyEffect.DenyOverride
+    }
+    if tv == "some(where (p.eft == allow)) && !some(where (p.eft == deny))" {
+        return PolicyEffect.AllowAndDeny
+    }
+    if tv == "priority(p.eft) || deny" {
+        return PolicyEffect.Priority
+    }
+    if tv == "subjectPriority(p.eft) || deny" {
+        return PolicyEffect.SubjectPriority
+    }
+
     let cleaned: str = remove_comment(raw)
     // Strip all ASCII whitespace so minor spacing differences still match cleanly.
     let bytes: [u8] = cleaned
@@ -340,9 +366,13 @@ pub fn parse_policy_effect(raw: str) -> PolicyEffect fails { CasbinError } {
     fail CasbinError.UnsupportedEffect { effect: cleaned }
 }
 
-/// Encodes a policy rule slice into a collision-free length-prefixed key for `SecureMap` dedup.
+/// Encodes a policy rule slice into a collision-free length-prefixed key for deduplication.
 pub fn encode_rule_key(rule: [str]) -> str {
-    let out: str = ""
+    let total: u64 = 0u64
+    for i in 0u64..rule.len {
+        total += rule[i].len() + 3u64
+    }
+    let out: str = if total <= 23u64 { "" } else { std.text.with_capacity(total) }
     for i in 0u64..rule.len {
         std.text.push_u64(mut out, rule[i].len())
         out.push(":")
@@ -361,8 +391,13 @@ pub struct Assertion {
     pub field_names: Vec<str>,
     /// Ordered policy rows (for `p*` and `g*` assertions).
     pub policy: Vec<Vec<str>>,
-    /// HashDoS-safe O(1) deduplication index mapping `encode_rule_key(rule) -> row_index`.
-    priv policy_index: std.SecureMap<str, u64>,
+    /// Zero-key-allocation SipHash-1-3 intrusive bucket table for O(1) rule deduplication.
+    priv dedup_head: Vec<u32>,
+    priv dedup_next: Vec<u32>,
+    priv dedup_hash: Vec<u64>,
+    priv dedup_mask: u64,
+    /// Monotonically incremented on every policy mutation (for O(1) cache/index coherence).
+    priv version: u64,
     /// Precomputed index of `eft` field in `p*` definitions, if present.
     pub eft_index: Option<u64>,
     /// Precomputed index of `dom` field in `p*` definitions, if present.
@@ -384,25 +419,38 @@ pub fn Assertion.new(sec: str, key: str, value: str) -> Assertion {
     let role_token_count: u64 = 0u64
 
     if sec == "r" || sec == "p" {
-        let parts: Vec<str> = cleaned.split(",")
-        let n: u64 = parts.len()
-        for i in 0u64..n {
-            let fname: str = trim_view(parts[i]).to_owned()
-            if !fname.is_empty() {
-                let idx: u64 = field_names.len()
-                if fname == "eft" { eft_index = .Some(idx) }
-                if fname == "dom" { dom_index = .Some(idx) }
-                if fname == "priority" { priority_index = .Some(idx) }
-                tokens.push("${key}_${fname}")
-                field_names.push(move fname)
+        let bytes: [u8] = cleaned
+        let n: u64 = bytes.len
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= n {
+            if i == n || bytes[i] == ',' {
+                let fname_v: view str = trim_view(cleaned[start..i])
+                if !fname_v.is_empty() {
+                    let idx: u64 = field_names.len()
+                    if fname_v == "eft" { eft_index = .Some(idx) }
+                    else if fname_v == "dom" { dom_index = .Some(idx) }
+                    else if fname_v == "priority" { priority_index = .Some(idx) }
+                    tokens.push("${key}_${fname_v}")
+                    field_names.push(fname_v.to_owned())
+                }
+                start = i + 1u64
             }
+            i += 1u64
         }
     } else if sec == "g" {
-        let parts: Vec<str> = cleaned.split(",")
-        for i in 0u64..parts.len() {
-            if !trim_view(parts[i]).is_empty() {
-                role_token_count += 1u64
+        let bytes: [u8] = cleaned
+        let n: u64 = bytes.len
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= n {
+            if i == n || bytes[i] == ',' {
+                if !trim_view(cleaned[start..i]).is_empty() {
+                    role_token_count += 1u64
+                }
+                start = i + 1u64
             }
+            i += 1u64
         }
     }
 
@@ -412,7 +460,11 @@ pub fn Assertion.new(sec: str, key: str, value: str) -> Assertion {
         tokens: move tokens,
         field_names: move field_names,
         policy: Vec.new(),
-        policy_index: std.SecureMap.with_key(casbin_sip_key()),
+        dedup_head: Vec.new(),
+        dedup_next: Vec.new(),
+        dedup_hash: Vec.new(),
+        dedup_mask: 0u64,
+        version: 0u64,
         eft_index,
         dom_index,
         priority_index,
@@ -420,29 +472,88 @@ pub fn Assertion.new(sec: str, key: str, value: str) -> Assertion {
     }
 }
 
-/// Returns `true` if `rule` already exists in `a` (O(1) via `SecureMap`).
+/// Pre-reserves policy and dedup capacity to minimize allocations during bulk CSV loads.
+priv fn assertion_reserve_policies(mut a: Assertion, additional: u64) {
+    if additional == 0u64 { return }
+    let want_n: u64 = a.policy.len() + additional
+    a.policy.reserve(additional)
+    a.dedup_next.reserve(additional)
+    a.dedup_hash.reserve(additional)
+    let want_buckets: u64 = next_pow2_min16(want_n * 2u64)
+    if a.dedup_head.len() < want_buckets {
+        a.rehash_dedup(want_buckets)
+    }
+}
+
+/// Rebuilds the flat bucket heads for `a.policy` at power-of-two capacity `new_cap`.
+@overflow(wrap)
+priv fn Assertion.rehash_dedup(mut a: Assertion, new_cap: u64) {
+    let head: Vec<u32> = Vec.filled(new_cap, NO_ROW_IDX)
+    let mask: u64 = new_cap - 1u64
+    let n: u64 = a.dedup_hash.len()
+    for i in 0u64..n {
+        let b: u64 = a.dedup_hash[i] & mask
+        a.dedup_next[i] = head[b]
+        head[b] = i.to_u32()
+    }
+    a.dedup_head = move head
+    a.dedup_mask = mask
+}
+
+/// Finds the policy row index matching `rule` using zero-allocation keyed SipHash-1-3.
+@inline
+@overflow(wrap)
+priv fn Assertion.find_policy_index(a: Assertion, rule: [str], h: u64) -> Option<u64> {
+    if a.dedup_head.is_empty() {
+        return .None
+    }
+    let cur: u32 = a.dedup_head[h & a.dedup_mask]
+    while cur != NO_ROW_IDX {
+        let idx: u64 = cur.to_u64()
+        if a.dedup_hash[idx] == h && str_slices_eq(a.policy[idx].view_of(), rule) {
+            return .Some(idx)
+        }
+        cur = a.dedup_next[idx]
+    }
+    .None
+}
+
+/// Returns `true` if `rule` already exists in `a` (O(1) zero-allocation hash lookup).
 pub fn Assertion.has_policy(a: Assertion, rule: [str]) -> bool {
-    let k: str = encode_rule_key(rule)
-    a.policy_index.contains_str(k)
+    if a.policy.is_empty() { return false }
+    let h: u64 = casbin_hash_rule(rule)
+    a.find_policy_index(rule, h).is_some()
 }
 
 /// Appends `rule` if not already present, returning `true` when inserted.
+@overflow(wrap)
 pub fn Assertion.add_policy(mut a: Assertion, move rule: Vec<str>) -> bool {
-    let k: str = encode_rule_key(rule.view_of())
-    if a.policy_index.contains_str(k) {
+    let h: u64 = casbin_hash_rule(rule.view_of())
+    if a.find_policy_index(rule.view_of(), h).is_some() {
         return false
     }
     let idx: u64 = a.policy.len()
+    let cap: u64 = a.dedup_head.len()
+    if cap == 0u64 {
+        a.dedup_head = Vec.filled(16u64, NO_ROW_IDX)
+        a.dedup_mask = 15u64
+    } else if (idx + 1u64) * 4u64 > cap * 3u64 {
+        a.rehash_dedup(cap << 1u64)
+    }
+    let b: u64 = h & a.dedup_mask
     a.policy.push(move rule)
-    a.policy_index.insert(move k, idx)
+    a.dedup_hash.push(h)
+    a.dedup_next.push(a.dedup_head[b])
+    a.dedup_head[b] = idx.to_u32()
+    a.version += 1u64
     true
 }
 
 /// Removes `rule` preserving order of remaining policies, returning `true` if removed.
 pub fn Assertion.remove_policy(mut a: Assertion, rule: [str]) -> bool {
-    let k: str = encode_rule_key(rule)
-    let Some(idx_view) = a.policy_index.get_view_str(k) else { return false }
-    let idx: u64 = idx_view
+    if a.policy.is_empty() { return false }
+    let h: u64 = casbin_hash_rule(rule)
+    let Some(idx) = a.find_policy_index(rule, h) else { return false }
     let n: u64 = a.policy.len()
     let rebuilt: Vec<Vec<str>> = Vec.with_capacity(n - 1u64)
     let i: u64 = 0u64
@@ -454,32 +565,55 @@ pub fn Assertion.remove_policy(mut a: Assertion, rule: [str]) -> bool {
     }
     a.policy = move rebuilt
     a.rebuild_index()
+    a.version += 1u64
     true
 }
 
-/// Rebuilds the internal `SecureMap` policy index from `a.policy`.
+/// Rebuilds the internal SipHash dedup table from `a.policy`.
+@overflow(wrap)
 priv fn Assertion.rebuild_index(mut a: Assertion) {
-    a.policy_index.clear()
     let n: u64 = a.policy.len()
-    for i in 0u64..n {
-        let k: str = encode_rule_key(a.policy[i].view_of())
-        a.policy_index.insert(move k, i)
+    a.dedup_next.clear()
+    a.dedup_hash.clear()
+    if n == 0u64 {
+        a.dedup_head.clear()
+        a.dedup_mask = 0u64
+        return
     }
+    let cap: u64 = next_pow2_min16(n * 2u64)
+    let head: Vec<u32> = Vec.filled(cap, NO_ROW_IDX)
+    let mask: u64 = cap - 1u64
+    a.dedup_next.reserve(n)
+    a.dedup_hash.reserve(n)
+    for i in 0u64..n {
+        let h: u64 = casbin_hash_rule(a.policy[i].view_of())
+        let b: u64 = h & mask
+        a.dedup_hash.push(h)
+        a.dedup_next.push(head[b])
+        head[b] = i.to_u32()
+    }
+    a.dedup_head = move head
+    a.dedup_mask = mask
 }
 
 /// Replaces all policies in `a` (deduplicating in order) and rebuilds the index.
 pub fn Assertion.set_policies(mut a: Assertion, move rules: Vec<Vec<str>>) {
-    a.policy.clear()
-    a.policy_index.clear()
+    a.clear_policy()
+    assertion_reserve_policies(mut a, rules.len())
     for rule in move rules {
         let _ = a.add_policy(move rule)
     }
+    a.version += 1u64
 }
 
 /// Clears all policies in `a`.
 pub fn Assertion.clear_policy(mut a: Assertion) {
     a.policy.clear()
-    a.policy_index.clear()
+    a.dedup_head.clear()
+    a.dedup_next.clear()
+    a.dedup_hash.clear()
+    a.dedup_mask = 0u64
+    a.version += 1u64
 }
 
 /// Returns the field index for an unprefixed field name (e.g. `"sub"` -> `0`).
@@ -638,13 +772,19 @@ pub fn Model.add_policy(mut m: Model, sec: str, ptype: str, move rule: Vec<str>)
 pub fn Model.add_policies(mut m: Model, sec: str, ptype: str, move rules: Vec<Vec<str>>) -> bool {
     let Some(ast) = Model.get_assertion_view(m, sec, ptype) else { return false }
     // Check for duplicates against existing policies and within the batch itself.
-    let batch_seen: std.SecureMap<str, bool> = std.SecureMap.with_key(casbin_sip_key())
+    let batch_hashes: Vec<u64> = Vec.with_capacity(rules.len())
     for i in 0u64..rules.len() {
-        let k: str = encode_rule_key(rules[i].view_of())
-        if ast.policy_index.contains_str(k) || batch_seen.contains_str(k) {
+        let rv: [str] = rules[i].view_of()
+        let h: u64 = casbin_hash_rule(rv)
+        if ast.find_policy_index(rv, h).is_some() {
             return false
         }
-        batch_seen.insert(move k, true)
+        for j in 0u64..batch_hashes.len() {
+            if batch_hashes[j] == h && str_slices_eq(rules[j].view_of(), rv) {
+                return false
+            }
+        }
+        batch_hashes.push(h)
     }
     for rule in move rules {
         let _ = m.add_policy(sec, ptype, move rule)
@@ -755,6 +895,7 @@ priv fn remove_filtered_in_map(
     vals[idx].policy = move kept
     if !removed.is_empty() {
         vals[idx].rebuild_index()
+        vals[idx].version += 1u64
     }
     let any_removed: bool = !removed.is_empty()
     (any_removed, move removed)

@@ -1013,3 +1013,51 @@ m = eval(p.sub_rule)
     assert me.get_all_actions() == ["read", "write"]
     assert me.get_all_roles() == ["admin"]
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_enforce_batch(e_dom: Enforcer, e_acl: Enforcer, e_rbac: Enforcer) -> bool fails { CasbinError } {
+    let ok1: bool = e_dom.enforce(["alice", "domain1", "data1", "read"])?
+    let ok2: bool = e_dom.enforce(["alice", "domain1", "data1", "write"])?
+    let no1: bool = e_dom.enforce(["alice", "domain2", "data1", "read"])?
+    let no2: bool = e_dom.enforce(["guest", "domain1", "data1", "read"])?
+    let ok3: bool = e_acl.enforce(["alice", "data1", "read"])?
+    let no3: bool = e_acl.enforce(["bob", "data1", "read"])?
+    let ok4: bool = e_rbac.enforce(["alice", "data2", "read"])?
+    let no4: bool = e_rbac.enforce(["bob", "data2", "write"])?
+    ok1 && ok2 && !no1 && !no2 && ok3 && !no3 && ok4 && !no4
+}
+
+test "zero allocation enforce hot path and index coherence" {
+    let dom_conf: str = """
+[request_definition]
+r = sub, dom, obj, act
+[policy_definition]
+p = sub, dom, obj, act
+[role_definition]
+g = _, _, _
+[policy_effect]
+e = some(where (p.eft == allow))
+[matchers]
+m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.obj == p.obj && r.act == p.act
+"""
+    let dom_pol: str = """
+p, viewer, domain1, data1, read
+p, editor, domain1, data1, write
+p, viewer, domain2, data1, read
+g, editor, viewer, domain1
+g, admin, editor, domain1
+g, alice, admin, domain1
+"""
+    let e_dom: Enforcer = Enforcer.from_str(dom_conf, dom_pol)?
+    let e_acl: Enforcer = Enforcer.from_str(basic_model_conf(), "p, alice, data1, read\np, bob, data2, write\n")?
+    let e_rbac: Enforcer = Enforcer.from_str(rbac_model_conf(), "p, data2_admin, data2, read\ng, alice, data2_admin\n")?
+
+    // Proves 0 heap allocations across RBAC-with-domains, ACL, and RBAC allow/deny calls.
+    assert zero_alloc_enforce_batch(e_dom, e_acl, e_rbac)?
+
+    // Mutate roles directly and confirm cached role-IDs invalidate cleanly.
+    assert e_dom.add_grouping_policy(["bob", "admin", "domain1"])
+    assert e_dom.enforce(["bob", "domain1", "data1", "read"])?
+    assert e_dom.remove_grouping_policy(["bob", "admin", "domain1"])
+    assert !e_dom.enforce(["bob", "domain1", "data1", "read"])?
+}

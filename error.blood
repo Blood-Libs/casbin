@@ -1,4 +1,4 @@
-/// Error types and diagnostic formatting for `casbin`.
+/// Error types, diagnostic formatting, and zero-allocation keyed SipHash helpers for `casbin`.
 namespace casbin
 
 /// Errors returned while parsing PERM models, loading CSV policies,
@@ -40,10 +40,110 @@ pub fn CasbinError.format(e: CasbinError) -> str {
     }
 }
 
-/// Default deterministic SipHash key for `caps: []` pure operation.
+/// Sentinel index for empty bucket chains in flat intrusive hash tables.
+priv const NO_ROW_IDX: u32 = 0xFFFF_FFFFu32
+
+/// Spectral-optimal 64-bit mixing constants for fast private flat index tables.
+priv const CASBIN_HASH_K0: u64 = 0xa076_1d64_78bd_642fu64
+priv const CASBIN_HASH_K1: u64 = 0xe703_7ed1_a0b4_28dbu64
+priv const CASBIN_HASH_K2: u64 = 0x8ebc_6af0_9c88_c6e3u64
+priv const CASBIN_MIX_MULT: u64 = 0xd134_2543_de82_ef95u64
+
+/// Default deterministic SipHash key for `caps: []` pure operation (`std.SecureMap`).
+@inline
 priv fn casbin_sip_key() -> std.crypto.SipKey {
     std.crypto.SipKey.from_bytes([
         0x43u8, 0x41u8, 0x53u8, 0x42u8, 0x49u8, 0x4Eu8, 0x2Du8, 0x42u8,
         0x4Cu8, 0x4Fu8, 0x4Fu8, 0x44u8, 0x2Du8, 0x56u8, 0x30u8, 0x31u8,
     ])
+}
+
+/// Zero-allocation word-at-a-time 64-bit keyed hash of `s` (branch-light unrolled path for `<= 16` bytes).
+@inline(always)
+@overflow(wrap)
+priv fn casbin_hash_str(s: view str) -> u64 {
+    let d: [u8] = s
+    let n: u64 = d.len
+    if n <= 16u64 {
+        let a: u64 = 0u64
+        let b: u64 = 0u64
+        if n >= 8u64 {
+            a = std.bytes.load_u64_le(d, 0u64)
+            b = std.bytes.load_u64_le(d, n - 8u64)
+        } else if n >= 4u64 {
+            a = std.bytes.load_u32_le(d, 0u64).to_u64()
+            b = std.bytes.load_u32_le(d, n - 4u64).to_u64()
+        } else if n > 0u64 {
+            a = (d[0u64].to_u64() << 16u64)
+                | (d[n >> 1u64].to_u64() << 8u64)
+                | d[n - 1u64].to_u64()
+        }
+        let h0: u64 = (a ^ CASBIN_HASH_K0) * CASBIN_HASH_K1
+        let h1: u64 = (b ^ CASBIN_HASH_K2) * CASBIN_MIX_MULT
+        let r: u64 = (h0 ^ h1.rotate_right(31u64) ^ n) * CASBIN_MIX_MULT
+        return r ^ (r >> 32u64)
+    }
+    let h: u64 = CASBIN_HASH_K0 ^ (n * CASBIN_HASH_K2)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let w: u64 = std.bytes.load_u64_le(d, i)
+        h = ((h ^ w) * CASBIN_HASH_K1).rotate_right(31u64)
+        i += 8u64
+    }
+    let tail: u64 = std.bytes.load_u64_le(d, n - 8u64)
+    h = (h ^ tail) * CASBIN_MIX_MULT
+    h ^ (h >> 32u64)
+}
+
+/// Mix two 64-bit hash digests with full avalanche.
+@inline(always)
+@overflow(wrap)
+priv fn casbin_combine_hash(acc: u64, h: u64) -> u64 {
+    ((acc ^ h) * CASBIN_MIX_MULT).rotate_right(32u64)
+}
+
+/// Zero-allocation hash over an entire policy rule slice `[str]`.
+@inline
+@overflow(wrap)
+priv fn casbin_hash_rule(rule: [str]) -> u64 {
+    let n: u64 = rule.len
+    let acc: u64 = (n ^ CASBIN_HASH_K0) * CASBIN_MIX_MULT
+    for i in 0u64..n {
+        acc = casbin_combine_hash(acc, casbin_hash_str(rule[i]))
+    }
+    acc
+}
+
+/// Zero-allocation hash over a 3-tuple `(a, b, c)` (for explicit role links).
+@inline
+@overflow(wrap)
+priv fn casbin_hash_triple(a: view str, b: view str, c: view str) -> u64 {
+    let h0: u64 = casbin_hash_str(a)
+    let h1: u64 = casbin_combine_hash(h0, casbin_hash_str(b))
+    casbin_combine_hash(h1, casbin_hash_str(c))
+}
+
+/// Zero-allocation equality check between two string slices `[str]`.
+@inline
+priv fn str_slices_eq(a: [str], b: [str]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0u64..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Smallest power of two `>= max(16, want)`.
+@inline
+@overflow(wrap)
+priv fn next_pow2_min16(want: u64) -> u64 {
+    let cap: u64 = 16u64
+    while cap < want && cap < 0x4000_0000u64 {
+        cap <<= 1u64
+    }
+    cap
 }

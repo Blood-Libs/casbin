@@ -5,6 +5,21 @@ All notable changes to `casbin` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-31
+
+### Performance
+- **Matcher `FastPlan` + Flat `PolicyBucketIndex` (`matcher.blood`, `enforcer.blood`):** Static sound prefix analysis extracts exact `r.<col> == p.<col>` conjuncts ahead of any fallible expression and partitions `p` policies into an intrusive CSR/chain hash-bucket index preserving exact ascending policy row order (all 5 effectors + `enforce_ex` identical). Specialized zero-allocation loops handle `.None`, `.Role3`, `.Role2`, and `.AstNodes` remainders.
+- **Pre-Resolved Role-ID & Bitset Transitive Closure Cache (`role_manager.blood`, `enforcer.blood`):** Pre-computes exact depth-bounded `u64` transitive reachability bitmasks (`N <= 64`) in `DomainGraph` with stack-buffered BFS (`[u64; 8]` visited, `[u32; 64]` queue for `N <= 512`), replaces `DomainGraph.name_to_id` with a zero-duplicate-clone flat intrusive hash index, and caches `(pol_dom_slot, pol_sub_id)` per indexed policy row with automatic `RoleManager.version` / `max_hierarchy_level` invalidation.
+- **Zero-Allocation Hot `Enforcer.enforce` (`@budget(max_heap_allocs: 0)`):** Caches default `("r", "p", "e", "m", "g")` slots directly on `Enforcer`, uses word-at-a-time 64-bit keyed hashing (`casbin_hash_str`, `100%` bounds-proved) for private flat index tables, and eliminates every temporary string/map allocation on allow and deny requests.
+- **Single-Pass Fused CSV & Policy Loading (`adapter.blood`, `model.blood`):** Fused line/field scanning in `load_policy_csv` skips `ptype` string allocation for `"p"`/`"g"`, pre-reserves policy and dedup capacity, replaces string-concatenated `encode_rule_key` dedup maps with flat intrusive rule hashing, and defers RBAC closure rebuilds during bulk `Enforcer.new` / `build_role_links` loading.
+- **Verified Benchmarks (VM BIR on real `fixture.bin`, exact FNV-1a `5098143389249137411`):**
+  - End-to-end `one_call`: `58,020,396` -> `1,720,343` net VM steps (**`33.73x` speedup**; library-only **`44.9x`**).
+  - `200 x enforcer.enforce`: `~56,217,000` -> `327,117` VM steps (**`171.9x` speedup**, `0` heap allocs).
+  - `Enforcer.from_str`: `~1,365,000` -> `955,401` VM steps (**`1.43x` speedup** including index & closure construction).
+
+### Added
+- Regression test `zero allocation enforce hot path and index coherence` proving `@budget(max_heap_allocs: 0)` across RBAC-with-domains, ACL, and RBAC allow/deny enforcement plus live mutation coherence.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

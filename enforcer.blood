@@ -1,6 +1,6 @@
-/// Casbin Enforcer: pre-compiled matchers, borrow-first policy evaluation with
-/// early-exit effectors, priority/subject-priority ordering, multi-section contexts,
-/// cycle detection, and full Policy + RBAC Management APIs.
+/// Casbin Enforcer: pre-compiled matchers with `FastPlan`, flat zero-allocation policy bucket index,
+/// O(1) cached default context, O(1) bitset RBAC reachability, immediate early-exit effectors,
+/// priority/subject-priority ordering, multi-section contexts, cycle detection, and full Policy + RBAC APIs.
 namespace casbin
 
 /// Evaluation context selecting numbered model definitions (`r2`/`p2`/`e2`/`m2`, etc.).
@@ -30,6 +30,261 @@ priv enum EffectKind {
     Deny,
 }
 
+/// Flat zero-string-allocation intrusive hash-bucket index over `p` policy rows
+/// keyed by the equality columns `(p[eq_p[0..eq_count]])` extracted by `FastPlan`.
+/// Buckets preserve exact ascending policy row order so all 5 Casbin effectors and `enforce_ex`
+/// visit matching rows identically to a full linear scan.
+priv struct PolicyBucketIndex {
+    priv valid: bool,
+    priv p_version: u64,
+    priv p_len: u64,
+    priv has_bad_arity: bool,
+    priv eq_r: [u64; 4],
+    priv eq_p: [u64; 4],
+    priv eq_count: u64,
+    priv mask: u64,
+    priv head: Vec<u32>,
+    priv next: Vec<u32>,
+    priv hashes: Vec<u64>,
+    /// Pre-resolved `RoleManager` domain slot & policy subject node ID per policy row
+    /// (valid when `has_role_cache` and `rm.version == rm_version && rm.max_hierarchy_level == rm_max_depth`).
+    priv has_role_cache: bool,
+    priv rm_version: u64,
+    priv rm_max_depth: u64,
+    priv pol_dom_slot: Vec<u32>,
+    priv pol_sub_id: Vec<u32>,
+}
+
+priv fn PolicyBucketIndex.empty() -> PolicyBucketIndex {
+    PolicyBucketIndex {
+        valid: false,
+        p_version: 0u64,
+        p_len: 0u64,
+        has_bad_arity: false,
+        eq_r: [0u64; 4],
+        eq_p: [0u64; 4],
+        eq_count: 0u64,
+        mask: 0u64,
+        head: Vec.new(),
+        next: Vec.new(),
+        hashes: Vec.new(),
+        has_role_cache: false,
+        rm_version: 0u64,
+        rm_max_depth: 0u64,
+        pol_dom_slot: Vec.new(),
+        pol_sub_id: Vec.new(),
+    }
+}
+
+/// Zero-allocation composite hash over `count` (`1..=4`) selected string columns.
+@inline(always)
+@overflow(wrap)
+priv fn hash_selected_fields(row: [str], cols: [u64; 4], count: u64) -> u64 {
+    if count == 3u64 {
+        let h0: u64 = casbin_hash_str(row[cols[0u64]])
+        let h1: u64 = casbin_combine_hash(h0, casbin_hash_str(row[cols[1u64]]))
+        return casbin_combine_hash(h1, casbin_hash_str(row[cols[2u64]]))
+    }
+    if count == 2u64 {
+        let h0: u64 = casbin_hash_str(row[cols[0u64]])
+        return casbin_combine_hash(h0, casbin_hash_str(row[cols[1u64]]))
+    }
+    if count == 1u64 {
+        return casbin_hash_str(row[cols[0u64]])
+    }
+    let h0: u64 = casbin_hash_str(row[cols[0u64]])
+    let h1: u64 = casbin_combine_hash(h0, casbin_hash_str(row[cols[1u64]]))
+    let h2: u64 = casbin_combine_hash(h1, casbin_hash_str(row[cols[2u64]]))
+    casbin_combine_hash(h2, casbin_hash_str(row[cols[3u64]]))
+}
+
+/// Zero-allocation exact equality check over `count` (`1..=4`) selected `(req, row)` columns.
+@inline(always)
+priv fn fields_match_selected(req: [str], row: [str], eq_r: [u64; 4], eq_p: [u64; 4], count: u64) -> bool {
+    if count == 3u64 {
+        return row[eq_p[0u64]] == req[eq_r[0u64]]
+            && row[eq_p[1u64]] == req[eq_r[1u64]]
+            && row[eq_p[2u64]] == req[eq_r[2u64]]
+    }
+    if count == 2u64 {
+        return row[eq_p[0u64]] == req[eq_r[0u64]]
+            && row[eq_p[1u64]] == req[eq_r[1u64]]
+    }
+    if count == 1u64 {
+        return row[eq_p[0u64]] == req[eq_r[0u64]]
+    }
+    row[eq_p[0u64]] == req[eq_r[0u64]]
+        && row[eq_p[1u64]] == req[eq_r[1u64]]
+        && row[eq_p[2u64]] == req[eq_r[2u64]]
+        && row[eq_p[3u64]] == req[eq_r[3u64]]
+}
+
+/// Builds a flat CSR/chain `PolicyBucketIndex` over `p_ast.policy` for `plan`, optionally
+/// pre-resolving `RoleManager` domain slots and policy subject IDs for zero-lookup RBAC checks.
+@overflow(wrap)
+priv fn build_policy_bucket_index(
+    p_ast: Assertion,
+    plan: FastPlan,
+    rms: std.SecureMap<str, RoleManager>,
+    default_g_idx: Option<u64>,
+) -> PolicyBucketIndex {
+    let eq_count: u64 = plan.eq_count
+    let n: u64 = p_ast.policy.len()
+    if eq_count == 0u64 || n == 0u64 {
+        return PolicyBucketIndex.empty()
+    }
+    let expected_p: u64 = p_ast.field_names.len()
+    for k in 0u64..eq_count {
+        if plan.eq_p[k] >= expected_p {
+            return PolicyBucketIndex.empty()
+        }
+    }
+
+    let cap: u64 = next_pow2_min16(n * 2u64)
+    let mask: u64 = cap - 1u64
+    let head: Vec<u32> = Vec.filled(cap, NO_ROW_IDX)
+    let next: Vec<u32> = Vec.filled(n, NO_ROW_IDX)
+    let hashes: Vec<u64> = Vec.filled(n, 0u64)
+
+    // Determine whether we can pre-resolve `(pol_dom_slot, pol_sub_id)` against the matching `RoleManager`.
+    let has_role_cache: bool = false
+    let rm_version: u64 = 0u64
+    let rm_max_depth: u64 = 0u64
+    let rc_is_dom: bool = false
+    let rc_p_sub: u64 = 0u64
+    let rc_p_dom: u64 = 0u64
+    let rc_rm_opt: Option<view RoleManager> = .None
+
+    match plan.rem {
+        .Role3 { g_type, r_sub: _, p_sub, r_dom } => {
+            if p_sub < expected_p {
+                // Soundness guard: only pre-resolve `pol_dom_slot` when `r_dom == p_dom` is in `eq_r`/`eq_p`.
+                let found_p_dom: Option<u64> = for m in 0u64..eq_count {
+                    if plan.eq_r[m] == r_dom {
+                        break .Some(plan.eq_p[m])
+                    }
+                } else {
+                    .None
+                }
+                if found_p_dom is .Some(pd) {
+                    if get_rm_fast(rms, default_g_idx, g_type) is .Some(rm) {
+                        if rm.domain_matching_fn.is_none() && rm.role_matching_fn.is_none() {
+                            has_role_cache = true
+                            rm_version = rm.version
+                            rm_max_depth = rm.max_hierarchy_level
+                            rc_is_dom = true
+                            rc_p_sub = p_sub
+                            rc_p_dom = pd
+                            rc_rm_opt = .Some(rm)
+                        }
+                    }
+                }
+            }
+        },
+        .Role2 { g_type, r_sub: _, p_sub } => {
+            if p_sub < expected_p {
+                if get_rm_fast(rms, default_g_idx, g_type) is .Some(rm) {
+                    if rm.domain_matching_fn.is_none() && rm.role_matching_fn.is_none() {
+                        has_role_cache = true
+                        rm_version = rm.version
+                        rm_max_depth = rm.max_hierarchy_level
+                        rc_is_dom = false
+                        rc_p_sub = p_sub
+                        rc_rm_opt = .Some(rm)
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+
+    let pol_dom_slot: Vec<u32> = if has_role_cache { Vec.filled(n, NO_ROW_IDX) } else { Vec.new() }
+    let pol_sub_id: Vec<u32> = if has_role_cache { Vec.filled(n, NO_ROW_IDX) } else { Vec.new() }
+    let default_dom_slot: u32 = if has_role_cache && !rc_is_dom {
+        match rc_rm_opt {
+            .Some(rm) => match rm_fast_domain_index(rm, "") {
+                .Some(s) => s.to_u32(),
+                .None => NO_ROW_IDX,
+            },
+            .None => NO_ROW_IDX,
+        }
+    } else {
+        NO_ROW_IDX
+    }
+
+    // Insert in reverse index order so each bucket chain traverses policy rows in ascending order.
+    let k: u64 = n
+    while k > 0u64 {
+        k -= 1u64
+        let row: [str] = p_ast.policy[k].view_of()
+        if row.len != expected_p {
+            return PolicyBucketIndex {
+                valid: true,
+                p_version: p_ast.version,
+                p_len: n,
+                has_bad_arity: true,
+                eq_r: plan.eq_r,
+                eq_p: plan.eq_p,
+                eq_count,
+                mask: 0u64,
+                head: Vec.new(),
+                next: Vec.new(),
+                hashes: Vec.new(),
+                has_role_cache: false,
+                rm_version: 0u64,
+                rm_max_depth: 0u64,
+                pol_dom_slot: Vec.new(),
+                pol_sub_id: Vec.new(),
+            }
+        }
+        let h: u64 = hash_selected_fields(row, plan.eq_p, eq_count)
+        let b: u64 = h & mask
+        hashes[k] = h
+        next[k] = head[b]
+        head[b] = k.to_u32()
+
+        if has_role_cache {
+            if rc_rm_opt is .Some(rm) {
+                let dslot_u32: u32 = if rc_is_dom {
+                    match rm_fast_domain_index(rm, row[rc_p_dom]) {
+                        .Some(s) => s.to_u32(),
+                        .None => NO_ROW_IDX,
+                    }
+                } else {
+                    default_dom_slot
+                }
+                pol_dom_slot[k] = dslot_u32
+                if dslot_u32 != NO_ROW_IDX {
+                    let graphs: [DomainGraph] = rm.domains.values_view()
+                    let g: view DomainGraph = graphs[dslot_u32.to_u64()]
+                    if domain_graph_find_id(g, row[rc_p_sub]) is .Some(pid) {
+                        pol_sub_id[k] = pid
+                    }
+                }
+            }
+        }
+    }
+
+    PolicyBucketIndex {
+        valid: true,
+        p_version: p_ast.version,
+        p_len: n,
+        has_bad_arity: false,
+        eq_r: plan.eq_r,
+        eq_p: plan.eq_p,
+        eq_count,
+        mask,
+        head: move head,
+        next: move next,
+        hashes: move hashes,
+        has_role_cache,
+        rm_version,
+        rm_max_depth,
+        pol_dom_slot: move pol_dom_slot,
+        pol_sub_id: move pol_sub_id,
+    }
+}
+
 /// Main Casbin authorization enforcer.
 pub struct Enforcer {
     pub model: Model,
@@ -37,6 +292,15 @@ pub struct Enforcer {
     priv compiled_effects: std.SecureMap<str, PolicyEffect>,
     priv role_managers: std.SecureMap<str, RoleManager>,
     priv custom_functions: std.SecureMap<str, CustomFn>,
+    /// Cached O(1) indices for default context (`r`, `p`, `e`, `m`, `g`) to avoid map lookups on `enforce`.
+    priv default_r_idx: Option<u64>,
+    priv default_p_idx: Option<u64>,
+    priv default_m_idx: Option<u64>,
+    priv default_cm_idx: Option<u64>,
+    priv default_effect: Option<PolicyEffect>,
+    priv default_g_idx: Option<u64>,
+    /// Pre-built zero-alloc policy bucket index for default `p`/`m`.
+    priv default_p_index: PolicyBucketIndex,
     pub enabled: bool,
     pub auto_build_role_links: bool,
 }
@@ -63,6 +327,13 @@ pub fn Enforcer.new(move model: Model) -> Enforcer fails { CasbinError } {
         compiled_effects: std.SecureMap.with_key(casbin_sip_key()),
         role_managers: std.SecureMap.with_key(casbin_sip_key()),
         custom_functions: std.SecureMap.with_key(casbin_sip_key()),
+        default_r_idx: .None,
+        default_p_idx: .None,
+        default_m_idx: .None,
+        default_cm_idx: .None,
+        default_effect: .None,
+        default_g_idx: .None,
+        default_p_index: PolicyBucketIndex.empty(),
         enabled: true,
         auto_build_role_links: true,
     }
@@ -70,8 +341,9 @@ pub fn Enforcer.new(move model: Model) -> Enforcer fails { CasbinError } {
     e.recompile_all()?
     e.sort_policies()
     if e.auto_build_role_links {
-        e.build_role_links()
+        e.populate_role_links_inner()
     }
+    e.refresh_default_caches()
     e
 }
 
@@ -99,6 +371,29 @@ pub fn Enforcer.from_filtered_str(
     Enforcer.new(move model)?
 }
 
+/// Refreshes O(1) cached default indices and builds `default_p_index` for `("r", "p", "e", "m", "g")`.
+priv fn Enforcer.refresh_default_caches(mut e: Enforcer) {
+    e.default_r_idx = e.model.r.index_of_str_opt("r")
+    e.default_p_idx = e.model.p.index_of_str_opt("p")
+    e.default_m_idx = e.model.m.index_of_str_opt("m")
+    e.default_cm_idx = e.compiled_matchers.index_of_str_opt("m")
+    e.default_effect = e.compiled_effects.get_cloned_str("e")
+    e.default_g_idx = e.role_managers.index_of_str_opt("g")
+    e.rebuild_default_p_index()
+}
+
+/// Rebuilds only `default_p_index` from `e.model.p["p"]` and `e.compiled_matchers["m"]`.
+priv fn Enforcer.rebuild_default_p_index(mut e: Enforcer) {
+    e.default_p_index = PolicyBucketIndex.empty()
+    let Some(pi) = e.default_p_idx else { return }
+    let Some(cmi) = e.default_cm_idx else { return }
+    let pvals: [Assertion] = e.model.p.values_view()
+    let cmvals: [CompiledMatcher] = e.compiled_matchers.values_view()
+    if pi < pvals.len && cmi < cmvals.len {
+        e.default_p_index = build_policy_bucket_index(pvals[pi], cmvals[cmi].fast_plan, e.role_managers, e.default_g_idx)
+    }
+}
+
 /// Initializes isolated `RoleManager` instances for every `g*` assertion in `e.model`.
 /// Automatically enables `key_match` domain matching when the default matcher contains
 /// `keyMatch(r.<dom>, p.<dom>)`, matching `casbin-rs`.
@@ -120,6 +415,7 @@ priv fn Enforcer.init_role_managers(mut e: Enforcer) {
     if !e.role_managers.contains_str("g") {
         e.role_managers.insert("g", RoleManager.default())
     }
+    e.default_g_idx = e.role_managers.index_of_str_opt("g")
 }
 
 /// Checks whether the model's `m` matcher uses `keyMatch(r.<dom>, p.<dom>)`.
@@ -128,6 +424,9 @@ priv fn detect_domain_keymatch(model: Model) -> bool {
     let Some(p_ast) = model.p.get_view_str("p") else { return false }
     let Some(m_ast) = model.m.get_view_str("m") else { return false }
     if r_ast.field_names.len() < 2u64 || p_ast.field_names.len() < 2u64 {
+        return false
+    }
+    if !m_ast.value.contains("keyMatch(") {
         return false
     }
     let rf: view str = r_ast.field_names[1u64]
@@ -142,75 +441,109 @@ pub fn Enforcer.recompile_all(mut e: Enforcer) fails { CasbinError } {
     e.compiled_matchers.clear()
     e.compiled_effects.clear()
 
-    // Pre-parse all policy effects.
-    let ekeys: Vec<str> = e.model.e.keys()
-    for i in 0u64..ekeys.len() {
-        let ekey: str = ekeys[i].clone()
-        let Some(east) = e.model.e.get_view_str(ekey) else { continue }
-        let eft: PolicyEffect = parse_policy_effect(east.value)?
-        e.compiled_effects.insert(move ekey, eft)
+    // Pre-parse all policy effects without cloning key vectors.
+    let ekeys: [str] = e.model.e.keys_view()
+    let evals: [Assertion] = e.model.e.values_view()
+    for i in 0u64..ekeys.len {
+        let eft: PolicyEffect = parse_policy_effect(evals[i].value)?
+        e.compiled_effects.insert(ekeys[i].clone(), eft)
     }
 
     // Pre-compile all matchers against their corresponding `r*`/`p*` schemas.
-    let g_keys: Vec<str> = e.model.g.keys()
-    let mkeys: Vec<str> = e.model.m.keys()
-    for i in 0u64..mkeys.len() {
-        let mkey: str = mkeys[i].clone()
-        let suffix: str = key_suffix(mkey)
-        let rkey: str = "r${suffix}"
-        let pkey: str = "p${suffix}"
-        let Some(mast) = e.model.m.get_view_str(mkey) else { continue }
-        let r_ast_opt: Option<view Assertion> = match e.model.r.get_view_str(rkey) {
-            .Some(a) => .Some(a),
-            .None => e.model.r.get_view_str("r"),
+    let g_keys: [str] = e.model.g.keys_view()
+    let mkeys: [str] = e.model.m.keys_view()
+    let mvals: [Assertion] = e.model.m.values_view()
+    for i in 0u64..mkeys.len {
+        let mkey: view str = mkeys[i]
+        let r_ast_opt: Option<view Assertion> = if mkey == "m" {
+            e.model.r.get_view_str("r")
+        } else {
+            let suffix: str = key_suffix(mkey.to_owned())
+            let rkey: str = "r${suffix}"
+            match e.model.r.get_view_str(rkey) {
+                .Some(a) => .Some(a),
+                .None => e.model.r.get_view_str("r"),
+            }
         }
-        let p_ast_opt: Option<view Assertion> = match e.model.p.get_view_str(pkey) {
-            .Some(a) => .Some(a),
-            .None => e.model.p.get_view_str("p"),
+        let p_ast_opt: Option<view Assertion> = if mkey == "m" {
+            e.model.p.get_view_str("p")
+        } else {
+            let suffix: str = key_suffix(mkey.to_owned())
+            let pkey: str = "p${suffix}"
+            match e.model.p.get_view_str(pkey) {
+                .Some(a) => .Some(a),
+                .None => e.model.p.get_view_str("p"),
+            }
         }
         let Some(r_ast) = r_ast_opt else {
-            fail CasbinError.ModelError { section: "r", message: "missing request definition '${rkey}'" }
+            fail CasbinError.ModelError { section: "r", message: "missing request definition for '${mkey}'" }
         }
         let Some(p_ast) = p_ast_opt else {
-            fail CasbinError.ModelError { section: "p", message: "missing policy definition '${pkey}'" }
+            fail CasbinError.ModelError { section: "p", message: "missing policy definition for '${mkey}'" }
         }
-        let compiled: CompiledMatcher = compile_matcher(mast.value, r_ast, p_ast, g_keys.view_of())?
-        e.compiled_matchers.insert(move mkey, move compiled)
+        let compiled: CompiledMatcher = compile_matcher(mvals[i].value, r_ast, p_ast, g_keys)?
+        e.compiled_matchers.insert(mkey.to_owned(), move compiled)
     }
+    e.refresh_default_caches()
+}
+
+/// Zero-clone helper populating `rms` directly from `model_g` and building transitive closures once.
+priv fn populate_role_managers_from_g(
+    model_g: std.SecureMap<str, Assertion>,
+    mut rms_map: std.SecureMap<str, RoleManager>,
+) {
+    let gkeys: [str] = model_g.keys_view()
+    let gvals: [Assertion] = model_g.values_view()
+    for i in 0u64..gkeys.len {
+        let gkey: view str = gkeys[i]
+        let Some(rm_idx) = rms_map.index_of_str_opt(gkey) else { continue }
+        let g_ast: view Assertion = gvals[i]
+        let count: u64 = g_ast.role_token_count
+        let n_rows: u64 = g_ast.policy.len()
+        let rms: [RoleManager] = rms_map.values_view_mut()
+        rm_reserve_explicit(mut rms[rm_idx], n_rows)
+        for r in 0u64..n_rows {
+            let rule: [str] = g_ast.policy[r].view_of()
+            if rule.len < 2u64 { continue }
+            if count > 2u64 && rule.len >= 3u64 {
+                rm_add_link_view(mut rms[rm_idx], rule[0u64], rule[1u64], rule[2u64], true)
+            } else {
+                rm_add_link_view(mut rms[rm_idx], rule[0u64], rule[1u64], "", true)
+            }
+        }
+        rm_build_all_closures(mut rms[rm_idx])
+    }
+}
+
+/// Internal helper that populates freshly initialized `RoleManager`s without redundant `init_role_managers`.
+priv fn Enforcer.populate_role_links_inner(mut e: Enforcer) {
+    populate_role_managers_from_g(e.model.g, mut e.role_managers)
+    e.rebuild_default_p_index()
 }
 
 /// Rebuilds all `RoleManager` graphs from the `g*` grouping policies in `e.model`.
 pub fn Enforcer.build_role_links(mut e: Enforcer) {
     e.init_role_managers()
-    let rm_len: u64 = e.role_managers.len()
-    for i in 0u64..rm_len {
-        let rms: [RoleManager] = e.role_managers.values_view_mut()
+    let rms: [RoleManager] = e.role_managers.values_view_mut()
+    for i in 0u64..rms.len {
         rms[i].clear()
     }
-
-    let gkeys: Vec<str> = e.model.g.keys()
-    for i in 0u64..gkeys.len() {
-        let gkey: str = gkeys[i].clone()
-        let Some(rm_idx) = e.role_managers.index_of_str_opt(gkey) else { continue }
-        let Some(g_ast) = e.model.g.get_view_str(gkey) else { continue }
-        let count: u64 = g_ast.role_token_count
-        let rows: Vec<Vec<str>> = g_ast.policy.clone()
-        let rms: [RoleManager] = e.role_managers.values_view_mut()
-        for r in 0u64..rows.len() {
-            let rule: [str] = rows[r].view_of()
-            if rule.len < 2u64 { continue }
-            if count > 2u64 && rule.len >= 3u64 {
-                rms[rm_idx].add_link(rule[0u64], rule[1u64], .Some(rule[2u64].clone()))
-            } else {
-                rms[rm_idx].add_link(rule[0u64], rule[1u64], .None)
-            }
-        }
-    }
+    populate_role_managers_from_g(e.model.g, mut e.role_managers)
+    e.rebuild_default_p_index()
 }
 
 /// Checks whether a policy assertion `ptype` uses `subjectPriority(p.eft) || deny`.
-priv fn Enforcer.uses_subject_priority(e: Enforcer, ptype: str) -> bool {
-    let suffix: str = key_suffix(ptype)
+priv fn Enforcer.uses_subject_priority(e: Enforcer, ptype: view str) -> bool {
+    if ptype == "p" {
+        return match e.default_effect {
+            .Some(eft) => eft is .SubjectPriority,
+            .None => match e.compiled_effects.get_cloned_str("e") {
+                .Some(eft) => eft is .SubjectPriority,
+                .None => false,
+            },
+        }
+    }
+    let suffix: str = key_suffix(ptype.to_owned())
     let ekey: str = "e${suffix}"
     match e.compiled_effects.get_cloned_str(ekey) {
         .Some(eft) => eft is .SubjectPriority,
@@ -376,14 +709,26 @@ priv struct SortEntry {
 }
 
 /// Sorts policies in `p*` assertions according to `subjectPriority` and/or explicit `priority` column.
+/// Zero-allocation fast exit when neither `subjectPriority` nor a `priority` column is present.
 priv fn Enforcer.sort_policies(mut e: Enforcer) {
+    let any_work: bool = false
     let any_subj_prio: bool = false
-    let pkeys: Vec<str> = e.model.p.keys()
-    for i in 0u64..pkeys.len() {
-        if e.uses_subject_priority(pkeys[i]) {
-            any_subj_prio = true
-            break
+    {
+        let pkeys: [str] = e.model.p.keys_view()
+        let pvals: [Assertion] = e.model.p.values_view()
+        for i in 0u64..pkeys.len {
+            let sp: bool = e.uses_subject_priority(pkeys[i])
+            if sp {
+                any_subj_prio = true
+                any_work = true
+            }
+            if pvals[i].priority_index.is_some() {
+                any_work = true
+            }
         }
+    }
+    if !any_work {
+        return
     }
 
     let hierarchy: Option<std.SecureMap<str, u64>> = if any_subj_prio {
@@ -395,6 +740,8 @@ priv fn Enforcer.sort_policies(mut e: Enforcer) {
         .None
     }
 
+    let pkeys: Vec<str> = e.model.p.keys()
+    let sorted_any: bool = false
     for i in 0u64..pkeys.len() {
         let ptype: str = pkeys[i].clone()
         let use_sp: bool = e.uses_subject_priority(ptype)
@@ -438,6 +785,7 @@ priv fn Enforcer.sort_policies(mut e: Enforcer) {
                         reordered.push(old_pol[entries[k].orig_idx].clone())
                     }
                     pvals[p_idx].set_policies(move reordered)
+                    sorted_any = true
                 }
             }
         }
@@ -477,14 +825,369 @@ priv fn Enforcer.sort_policies(mut e: Enforcer) {
                     reordered.push(old_pol[entries[k].orig_idx].clone())
                 }
                 pvals[p_idx].set_policies(move reordered)
+                sorted_any = true
             }
         }
+    }
+    if sorted_any {
+        e.rebuild_default_p_index()
     }
 }
 
 // ============================================================================
-// Core Enforcement Engine (Borrow-First Scan + Immediate Early-Exit)
+// Core Enforcement Engine (Indexed Fast Path + Borrow-First Scan)
 // ============================================================================
+
+/// Resolves the `EffectKind` of a matched policy row.
+@inline(always)
+priv fn row_effect_kind(row: [str], eft_idx: Option<u64>) -> EffectKind {
+    match eft_idx {
+        .Some(ei) => {
+            let eft_val: view str = row[ei]
+            if eft_val == "deny" {
+                EffectKind.Deny
+            } else if eft_val == "allow" {
+                EffectKind.Allow
+            } else {
+                EffectKind.Indeterminate
+            }
+        },
+        .None => EffectKind.Allow,
+    }
+}
+
+/// Looks up a `RoleManager` by `g_type`, using the O(1) cached `default_g_idx` when `g_type == "g"`.
+@inline(always)
+priv fn get_rm_fast(
+    rms: std.SecureMap<str, RoleManager>,
+    default_g_idx: Option<u64>,
+    g_type: view str,
+) -> Option<view RoleManager> {
+    if g_type == "g" {
+        if default_g_idx is .Some(gi) {
+            let keys: [str] = rms.keys_view()
+            if gi < keys.len && keys[gi] == "g" {
+                let vals: [RoleManager] = rms.values_view()
+                return .Some(vals[gi])
+            }
+        }
+    }
+    rms.get_view_str(g_type)
+}
+
+/// Zero-allocation indexed enforcement for `Enforcer.enforce(req)` (`collect_explain == false`).
+/// Uses `PolicyBucketIndex` + O(1) bitset `RoleManager` with exact ascending row order.
+@overflow(wrap)
+priv fn enforce_indexed_bool(
+    compiled: CompiledMatcher,
+    effect: PolicyEffect,
+    p_ast: Assertion,
+    p_idx: PolicyBucketIndex,
+    req: [str],
+    rms: std.SecureMap<str, RoleManager>,
+    default_g_idx: Option<u64>,
+    custom_fns: std.SecureMap<str, CustomFn>,
+) -> bool fails { CasbinError } {
+    let h: u64 = hash_selected_fields(req, p_idx.eq_r, p_idx.eq_count)
+    let cur: u32 = p_idx.head[h & p_idx.mask]
+    if cur == NO_ROW_IDX {
+        return effect is .DenyOverride
+    }
+
+    let eft_idx: Option<u64> = p_ast.eft_index
+    let res: bool = effect is .DenyOverride
+
+    // Specialized ultra-fast loop for Role3 (`g(r.sub, p.sub, r.dom) && ...`) and Role2 (`g(r.sub, p.sub) && ...`).
+    match compiled.fast_plan.rem {
+        .None => {
+            while cur != NO_ROW_IDX {
+                let idx: u64 = cur.to_u64()
+                cur = p_idx.next[idx]
+                if p_idx.hashes[idx] != h { continue }
+                let row: [str] = p_ast.policy[idx].view_of()
+                if !fields_match_selected(req, row, p_idx.eq_r, p_idx.eq_p, p_idx.eq_count) { continue }
+                let kind: EffectKind = row_effect_kind(row, eft_idx)
+                match effect {
+                    .AllowOverride => if kind is .Allow { return true },
+                    .DenyOverride => if kind is .Deny { return false },
+                    .AllowAndDeny => {
+                        if kind is .Allow { res = true }
+                        else if kind is .Deny { return false }
+                    },
+                    .Priority | .SubjectPriority => {
+                        if kind is .Allow { return true }
+                        else if kind is .Deny { return false }
+                    },
+                }
+            }
+            return res
+        },
+        .Role3 { g_type, r_sub, p_sub, r_dom } => {
+            let req_sub: view str = req[r_sub]
+            let req_dom: view str = req[r_dom]
+            let rm_opt: Option<view RoleManager> = get_rm_fast(rms, default_g_idx, g_type)
+            let resolved: bool = false
+            let src_found: bool = false
+            let dom_slot: u64 = 0u64
+            let src_id: u32 = 0u32
+            let use_bitset: bool = false
+            let reach_mask: u64 = 0u64
+            let use_fallback: bool = false
+            let role_cache_ok: bool = false
+
+            while cur != NO_ROW_IDX {
+                let idx: u64 = cur.to_u64()
+                cur = p_idx.next[idx]
+                if p_idx.hashes[idx] != h { continue }
+                let row: [str] = p_ast.policy[idx].view_of()
+                if !fields_match_selected(req, row, p_idx.eq_r, p_idx.eq_p, p_idx.eq_count) { continue }
+
+                let pol_sub: view str = row[p_sub]
+                let matched: bool = if req_sub == pol_sub {
+                    true
+                } else {
+                    match rm_opt {
+                        .None => false,
+                        .Some(rm) => {
+                            if !resolved {
+                                resolved = true
+                                if p_idx.has_role_cache
+                                    && p_idx.rm_version == rm.version
+                                    && p_idx.rm_max_depth == rm.max_hierarchy_level
+                                    && rm.domain_matching_fn.is_none()
+                                    && rm.role_matching_fn.is_none()
+                                {
+                                    role_cache_ok = true
+                                    let dslot_u32: u32 = p_idx.pol_dom_slot[idx]
+                                    if dslot_u32 != NO_ROW_IDX {
+                                        dom_slot = dslot_u32.to_u64()
+                                        let graphs: [DomainGraph] = rm.domains.values_view()
+                                        let g: view DomainGraph = graphs[dom_slot]
+                                        if domain_graph_find_id(g, req_sub) is .Some(sid) {
+                                            src_found = true
+                                            src_id = sid
+                                            let su: u64 = sid.to_u64()
+                                            if g.closure_valid && g.closure_depth == rm.max_hierarchy_level && su < g.reach_mask.len() {
+                                                use_bitset = true
+                                                reach_mask = g.reach_mask[su]
+                                            }
+                                        }
+                                    }
+                                } else if rm.domain_matching_fn.is_some() || rm.role_matching_fn.is_some() {
+                                    use_fallback = true
+                                } else if rm_fast_domain_index(rm, req_dom) is .Some(dslot) {
+                                    dom_slot = dslot
+                                    let graphs: [DomainGraph] = rm.domains.values_view()
+                                    let g: view DomainGraph = graphs[dslot]
+                                    if domain_graph_find_id(g, req_sub) is .Some(sid) {
+                                        src_found = true
+                                        src_id = sid
+                                        let su: u64 = sid.to_u64()
+                                        if g.closure_valid && g.closure_depth == rm.max_hierarchy_level && su < g.reach_mask.len() {
+                                            use_bitset = true
+                                            reach_mask = g.reach_mask[su]
+                                        }
+                                    }
+                                }
+                            }
+                            if use_fallback {
+                                rm.has_link_view(req_sub, pol_sub, req_dom)
+                            } else if !src_found {
+                                false
+                            } else if role_cache_ok {
+                                let did: u32 = p_idx.pol_sub_id[idx]
+                                if did == NO_ROW_IDX {
+                                    false
+                                } else if use_bitset && did < 64u32 {
+                                    ((reach_mask >> did.to_u64()) & 1u64) != 0u64
+                                } else {
+                                    let graphs: [DomainGraph] = rm.domains.values_view()
+                                    domain_graph_has_link_ids(graphs[dom_slot], src_id, did, rm.max_hierarchy_level)
+                                }
+                            } else {
+                                let graphs: [DomainGraph] = rm.domains.values_view()
+                                let g: view DomainGraph = graphs[dom_slot]
+                                match domain_graph_find_id(g, pol_sub) {
+                                    .Some(did) => {
+                                        if use_bitset && did < 64u32 {
+                                            ((reach_mask >> did.to_u64()) & 1u64) != 0u64
+                                        } else {
+                                            domain_graph_has_link_ids(g, src_id, did, rm.max_hierarchy_level)
+                                        }
+                                    },
+                                    .None => false,
+                                }
+                            }
+                        },
+                    }
+                }
+                if !matched { continue }
+                let kind: EffectKind = row_effect_kind(row, eft_idx)
+                match effect {
+                    .AllowOverride => if kind is .Allow { return true },
+                    .DenyOverride => if kind is .Deny { return false },
+                    .AllowAndDeny => {
+                        if kind is .Allow { res = true }
+                        else if kind is .Deny { return false }
+                    },
+                    .Priority | .SubjectPriority => {
+                        if kind is .Allow { return true }
+                        else if kind is .Deny { return false }
+                    },
+                }
+            }
+            return res
+        },
+        .Role2 { g_type, r_sub, p_sub } => {
+            let req_sub: view str = req[r_sub]
+            let rm_opt: Option<view RoleManager> = get_rm_fast(rms, default_g_idx, g_type)
+            let resolved: bool = false
+            let src_found: bool = false
+            let dom_slot: u64 = 0u64
+            let src_id: u32 = 0u32
+            let use_bitset: bool = false
+            let reach_mask: u64 = 0u64
+            let use_fallback: bool = false
+            let role_cache_ok: bool = false
+
+            while cur != NO_ROW_IDX {
+                let idx: u64 = cur.to_u64()
+                cur = p_idx.next[idx]
+                if p_idx.hashes[idx] != h { continue }
+                let row: [str] = p_ast.policy[idx].view_of()
+                if !fields_match_selected(req, row, p_idx.eq_r, p_idx.eq_p, p_idx.eq_count) { continue }
+
+                let pol_sub: view str = row[p_sub]
+                let matched: bool = if req_sub == pol_sub {
+                    true
+                } else {
+                    match rm_opt {
+                        .None => false,
+                        .Some(rm) => {
+                            if !resolved {
+                                resolved = true
+                                if p_idx.has_role_cache
+                                    && p_idx.rm_version == rm.version
+                                    && p_idx.rm_max_depth == rm.max_hierarchy_level
+                                    && rm.domain_matching_fn.is_none()
+                                    && rm.role_matching_fn.is_none()
+                                {
+                                    role_cache_ok = true
+                                    let dslot_u32: u32 = p_idx.pol_dom_slot[idx]
+                                    if dslot_u32 != NO_ROW_IDX {
+                                        dom_slot = dslot_u32.to_u64()
+                                        let graphs: [DomainGraph] = rm.domains.values_view()
+                                        let g: view DomainGraph = graphs[dom_slot]
+                                        if domain_graph_find_id(g, req_sub) is .Some(sid) {
+                                            src_found = true
+                                            src_id = sid
+                                            let su: u64 = sid.to_u64()
+                                            if g.closure_valid && g.closure_depth == rm.max_hierarchy_level && su < g.reach_mask.len() {
+                                                use_bitset = true
+                                                reach_mask = g.reach_mask[su]
+                                            }
+                                        }
+                                    }
+                                } else if rm.domain_matching_fn.is_some() || rm.role_matching_fn.is_some() {
+                                    use_fallback = true
+                                } else if rm_fast_domain_index(rm, "") is .Some(dslot) {
+                                    dom_slot = dslot
+                                    let graphs: [DomainGraph] = rm.domains.values_view()
+                                    let g: view DomainGraph = graphs[dslot]
+                                    if domain_graph_find_id(g, req_sub) is .Some(sid) {
+                                        src_found = true
+                                        src_id = sid
+                                        let su: u64 = sid.to_u64()
+                                        if g.closure_valid && g.closure_depth == rm.max_hierarchy_level && su < g.reach_mask.len() {
+                                            use_bitset = true
+                                            reach_mask = g.reach_mask[su]
+                                        }
+                                    }
+                                }
+                            }
+                            if use_fallback {
+                                rm.has_link_view(req_sub, pol_sub, "")
+                            } else if !src_found {
+                                false
+                            } else if role_cache_ok {
+                                let did: u32 = p_idx.pol_sub_id[idx]
+                                if did == NO_ROW_IDX {
+                                    false
+                                } else if use_bitset && did < 64u32 {
+                                    ((reach_mask >> did.to_u64()) & 1u64) != 0u64
+                                } else {
+                                    let graphs: [DomainGraph] = rm.domains.values_view()
+                                    domain_graph_has_link_ids(graphs[dom_slot], src_id, did, rm.max_hierarchy_level)
+                                }
+                            } else {
+                                let graphs: [DomainGraph] = rm.domains.values_view()
+                                let g: view DomainGraph = graphs[dom_slot]
+                                match domain_graph_find_id(g, pol_sub) {
+                                    .Some(did) => {
+                                        if use_bitset && did < 64u32 {
+                                            ((reach_mask >> did.to_u64()) & 1u64) != 0u64
+                                        } else {
+                                            domain_graph_has_link_ids(g, src_id, did, rm.max_hierarchy_level)
+                                        }
+                                    },
+                                    .None => false,
+                                }
+                            }
+                        },
+                    }
+                }
+                if !matched { continue }
+                let kind: EffectKind = row_effect_kind(row, eft_idx)
+                match effect {
+                    .AllowOverride => if kind is .Allow { return true },
+                    .DenyOverride => if kind is .Deny { return false },
+                    .AllowAndDeny => {
+                        if kind is .Allow { res = true }
+                        else if kind is .Deny { return false }
+                    },
+                    .Priority | .SubjectPriority => {
+                        if kind is .Allow { return true }
+                        else if kind is .Deny { return false }
+                    },
+                }
+            }
+            return res
+        },
+        .AstNodes { nodes } => {
+            let rv: ReqView = ReqView.Strs { items: req }
+            let rem_len: u64 = nodes.len()
+            while cur != NO_ROW_IDX {
+                let idx: u64 = cur.to_u64()
+                cur = p_idx.next[idx]
+                if p_idx.hashes[idx] != h { continue }
+                let row: [str] = p_ast.policy[idx].view_of()
+                if !fields_match_selected(req, row, p_idx.eq_r, p_idx.eq_p, p_idx.eq_count) { continue }
+                let matched: bool = for k in 0u64..rem_len {
+                    if !eval_bool_node(compiled, nodes[k], rv, row, true, rms, custom_fns, 0u64)? {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if !matched { continue }
+                let kind: EffectKind = row_effect_kind(row, eft_idx)
+                match effect {
+                    .AllowOverride => if kind is .Allow { return true },
+                    .DenyOverride => if kind is .Deny { return false },
+                    .AllowAndDeny => {
+                        if kind is .Allow { res = true }
+                        else if kind is .Deny { return false }
+                    },
+                    .Priority | .SubjectPriority => {
+                        if kind is .Allow { return true }
+                        else if kind is .Deny { return false }
+                    },
+                }
+            }
+            return res
+        },
+    }
+}
 
 /// Evaluates `compiled` over `p_ast`'s policies with early-exit according to `effect`.
 priv fn enforce_loop(
@@ -555,19 +1258,7 @@ priv fn enforce_loop(
         let kind: EffectKind = if !matched {
             EffectKind.Indeterminate
         } else {
-            match eft_idx {
-                .Some(ei) => {
-                    let eft_val: view str = row[ei]
-                    if eft_val == "deny" {
-                        EffectKind.Deny
-                    } else if eft_val == "allow" {
-                        EffectKind.Allow
-                    } else {
-                        EffectKind.Indeterminate
-                    }
-                },
-                .None => EffectKind.Allow,
-            }
+            row_effect_kind(row, eft_idx)
         }
 
         match effect {
@@ -659,7 +1350,73 @@ priv fn Enforcer.enforce_internal(
 }
 
 /// Decides whether string request `req` (e.g. `["alice", "data1", "read"]`) is allowed.
+/// Uses O(1) cached default context, zero-alloc `PolicyBucketIndex`, and O(1) bitset RBAC reachability.
 pub fn Enforcer.enforce(e: Enforcer, req: [str]) -> bool fails { CasbinError } {
+    if !e.enabled {
+        return true
+    }
+    if e.default_r_idx is .Some(ri) {
+        if e.default_p_idx is .Some(pi) {
+            if e.default_m_idx is .Some(mi) {
+                if e.default_cm_idx is .Some(cmi) {
+                    if e.default_effect is .Some(effect) {
+                        let rkeys: [str] = e.model.r.keys_view()
+                        let pkeys: [str] = e.model.p.keys_view()
+                        let mkeys: [str] = e.model.m.keys_view()
+                        let cmvals: [CompiledMatcher] = e.compiled_matchers.values_view()
+                        if ri < rkeys.len && rkeys[ri] == "r"
+                            && pi < pkeys.len && pkeys[pi] == "p"
+                            && mi < mkeys.len && mkeys[mi] == "m"
+                            && cmi < cmvals.len
+                        {
+                            let rvals: [Assertion] = e.model.r.values_view()
+                            let pvals: [Assertion] = e.model.p.values_view()
+                            let mvals: [Assertion] = e.model.m.values_view()
+                            let r_ast: view Assertion = rvals[ri]
+                            let p_ast: view Assertion = pvals[pi]
+                            let m_ast: view Assertion = mvals[mi]
+                            let cm: view CompiledMatcher = cmvals[cmi]
+                            if cm.source == m_ast.value {
+                                let expected_r: u64 = r_ast.field_names.len()
+                                if expected_r != req.len {
+                                    fail CasbinError.RequestError { expected: expected_r, actual: req.len }
+                                }
+                                let p_idx: view PolicyBucketIndex = e.default_p_index
+                                if p_idx.valid
+                                    && !p_idx.has_bad_arity
+                                    && p_idx.p_version == p_ast.version
+                                    && p_idx.p_len == p_ast.policy.len()
+                                {
+                                    return enforce_indexed_bool(
+                                        cm,
+                                        effect,
+                                        p_ast,
+                                        p_idx,
+                                        req,
+                                        e.role_managers,
+                                        e.default_g_idx,
+                                        e.custom_functions,
+                                    )?
+                                }
+                                let pair: (bool, Vec<Vec<str>>) = enforce_loop(
+                                    cm,
+                                    effect,
+                                    r_ast,
+                                    p_ast,
+                                    ReqView.Strs { items: req },
+                                    req.len,
+                                    e.role_managers,
+                                    e.custom_functions,
+                                    false,
+                                )?
+                                return pair.0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let ctx: EnforceContext = EnforceContext.new("")
     let pair: (bool, Vec<Vec<str>>) = e.enforce_internal(ctx, ReqView.Strs { items: req }, req.len, .None, false)?
     pair.0
@@ -790,6 +1547,7 @@ pub fn Enforcer.set_matching_fn(
 ) {
     if !e.role_managers.contains_str(ptype) {
         e.role_managers.insert(ptype.clone(), RoleManager.default())
+        e.default_g_idx = e.role_managers.index_of_str_opt("g")
     }
     if e.role_managers.index_of_str_opt(ptype) is .Some(idx) {
         let rms: [RoleManager] = e.role_managers.values_view_mut()
@@ -801,6 +1559,7 @@ pub fn Enforcer.set_matching_fn(
 pub fn Enforcer.set_role_matching_fn(mut e: Enforcer, ptype: str, role_fn: Option<fn(str, str) -> bool>) {
     if !e.role_managers.contains_str(ptype) {
         e.role_managers.insert(ptype.clone(), RoleManager.default())
+        e.default_g_idx = e.role_managers.index_of_str_opt("g")
     }
     if e.role_managers.index_of_str_opt(ptype) is .Some(idx) {
         let rms: [RoleManager] = e.role_managers.values_view_mut()
@@ -812,6 +1571,7 @@ pub fn Enforcer.set_role_matching_fn(mut e: Enforcer, ptype: str, role_fn: Optio
 pub fn Enforcer.set_domain_matching_fn(mut e: Enforcer, ptype: str, domain_fn: Option<fn(str, str) -> bool>) {
     if !e.role_managers.contains_str(ptype) {
         e.role_managers.insert(ptype.clone(), RoleManager.default())
+        e.default_g_idx = e.role_managers.index_of_str_opt("g")
     }
     if e.role_managers.index_of_str_opt(ptype) is .Some(idx) {
         let rms: [RoleManager] = e.role_managers.values_view_mut()
@@ -856,9 +1616,9 @@ priv fn Enforcer.sync_add_role_link(mut e: Enforcer, ptype: str, rule: [str]) {
     let Some(idx) = e.role_managers.index_of_str_opt(ptype) else { return }
     let rms: [RoleManager] = e.role_managers.values_view_mut()
     if count > 2u64 && rule.len >= 3u64 {
-        rms[idx].add_link(rule[0u64], rule[1u64], .Some(rule[2u64].clone()))
+        rm_add_link_view(mut rms[idx], rule[0u64], rule[1u64], rule[2u64], false)
     } else {
-        rms[idx].add_link(rule[0u64], rule[1u64], .None)
+        rm_add_link_view(mut rms[idx], rule[0u64], rule[1u64], "", false)
     }
 }
 
@@ -884,6 +1644,9 @@ pub fn Enforcer.add_named_policy(mut e: Enforcer, ptype: str, rule: [str]) -> bo
     let added: bool = e.model.add_policy("p", ptype, slice_to_vec_str(rule))
     if added {
         e.sort_policies()
+        if ptype == "p" {
+            e.rebuild_default_p_index()
+        }
     }
     added
 }
@@ -896,6 +1659,9 @@ pub fn Enforcer.add_named_policies(mut e: Enforcer, ptype: str, move rules: Vec<
     let added: bool = e.model.add_policies("p", ptype, move rules)
     if added {
         e.sort_policies()
+        if ptype == "p" {
+            e.rebuild_default_p_index()
+        }
     }
     added
 }
@@ -905,7 +1671,11 @@ pub fn Enforcer.remove_policy(mut e: Enforcer, rule: [str]) -> bool {
 }
 
 pub fn Enforcer.remove_named_policy(mut e: Enforcer, ptype: str, rule: [str]) -> bool {
-    e.model.remove_policy("p", ptype, rule)
+    let removed: bool = e.model.remove_policy("p", ptype, rule)
+    if removed && ptype == "p" {
+        e.rebuild_default_p_index()
+    }
+    removed
 }
 
 pub fn Enforcer.remove_policies(mut e: Enforcer, rules: [Vec<str>]) -> bool {
@@ -913,7 +1683,11 @@ pub fn Enforcer.remove_policies(mut e: Enforcer, rules: [Vec<str>]) -> bool {
 }
 
 pub fn Enforcer.remove_named_policies(mut e: Enforcer, ptype: str, rules: [Vec<str>]) -> bool {
-    e.model.remove_policies("p", ptype, rules)
+    let removed: bool = e.model.remove_policies("p", ptype, rules)
+    if removed && ptype == "p" {
+        e.rebuild_default_p_index()
+    }
+    removed
 }
 
 pub fn Enforcer.remove_filtered_policy(mut e: Enforcer, field_index: u64, field_values: [str]) -> bool {
@@ -927,6 +1701,9 @@ pub fn Enforcer.remove_filtered_named_policy(
     field_values: [str],
 ) -> bool {
     let pair: (bool, Vec<Vec<str>>) = e.model.remove_filtered_policy("p", ptype, field_index, field_values)
+    if pair.0 && ptype == "p" {
+        e.rebuild_default_p_index()
+    }
     pair.0
 }
 
@@ -1069,11 +1846,11 @@ pub fn Enforcer.get_all_roles(e: Enforcer) -> Vec<str> {
 /// Clears all `p*` and `g*` policies and clears all `RoleManager` graphs.
 pub fn Enforcer.clear_policy(mut e: Enforcer) {
     e.model.clear_policy()
-    let n: u64 = e.role_managers.len()
-    for i in 0u64..n {
-        let rms: [RoleManager] = e.role_managers.values_view_mut()
+    let rms: [RoleManager] = e.role_managers.values_view_mut()
+    for i in 0u64..rms.len {
         rms[i].clear()
     }
+    e.default_p_index = PolicyBucketIndex.empty()
 }
 
 /// Exports all current `p*` and `g*` policies to Casbin CSV format.
@@ -1097,6 +1874,7 @@ pub fn Enforcer.load_policy_csv(mut e: Enforcer, csv_text: str) fails { CasbinEr
     if e.auto_build_role_links {
         e.build_role_links()
     }
+    e.refresh_default_caches()
 }
 
 // ============================================================================

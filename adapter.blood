@@ -1,4 +1,5 @@
-/// In-memory CSV Policy Adapter: parsing, filtered loading, and RFC-style CSV export.
+/// In-memory CSV Policy Adapter: zero-copy line scanning, single-pass CSV parsing,
+/// filtered loading, and RFC-style CSV export.
 namespace casbin
 
 /// Filter used by `load_filtered_policy_csv` to load a subset of `p` and `g` rules.
@@ -66,7 +67,7 @@ pub fn parse_csv_line(raw: str) -> Option<Vec<str>> {
     }
     let bytes: [u8] = line
     let n: u64 = bytes.len
-    let res: Vec<str> = Vec.new()
+    let res: Vec<str> = Vec.with_capacity(5u64)
     let pos: Option<u64> = .Some(0u64)
 
     while pos is .Some(p) {
@@ -74,45 +75,108 @@ pub fn parse_csv_line(raw: str) -> Option<Vec<str>> {
         while cur < n && is_ws(bytes[cur]) {
             cur += 1u64
         }
-        match parse_quoted_csv_field(line, cur) {
-            .Value { value, next_pos } => {
-                res.push(move value)
-                pos = next_pos
-            },
-            .Unclosed => {
-                let end: u64 = n
-                while end > cur && is_ws(bytes[end - 1u64]) { end -= 1u64 }
-                res.push(line[cur..end].clone())
-                pos = .None
-            },
-            .NotQuoted => {
-                let comma: Option<u64> = .None
-                let j: u64 = cur
-                while j < n {
-                    if bytes[j] == ',' {
-                        comma = .Some(j)
-                        break
-                    }
-                    j += 1u64
-                }
-                match comma {
-                    .Some(cpos) => {
-                        let end: u64 = cpos
-                        while end > cur && is_ws(bytes[end - 1u64]) { end -= 1u64 }
-                        res.push(line[cur..end].clone())
-                        pos = .Some(cpos + 1u64)
-                    },
-                    .None => {
-                        let end: u64 = n
-                        while end > cur && is_ws(bytes[end - 1u64]) { end -= 1u64 }
-                        res.push(line[cur..end].clone())
-                        pos = .None
-                    },
-                }
-            },
+        if cur < n && bytes[cur] == '"' {
+            match parse_quoted_csv_field(line, cur) {
+                .Value { value, next_pos } => {
+                    res.push(move value)
+                    pos = next_pos
+                    continue
+                },
+                .Unclosed => {
+                    let end: u64 = n
+                    while end > cur && is_ws(bytes[end - 1u64]) { end -= 1u64 }
+                    res.push(line[cur..end].clone())
+                    pos = .None
+                    continue
+                },
+                .NotQuoted => {},
+            }
         }
+        let j: u64 = cur
+        while j < n && bytes[j] != ',' {
+            j += 1u64
+        }
+        let end: u64 = j
+        while end > cur && is_ws(bytes[end - 1u64]) { end -= 1u64 }
+        res.push(line[cur..end].clone())
+        pos = if j < n { .Some(j + 1u64) } else { .None }
     }
     .Some(move res)
+}
+
+/// Fast single-pass CSV line parser returning `(ptype, rule)` directly with zero double-allocation
+/// or field re-cloning on the common unquoted path.
+@overflow(wrap)
+priv fn parse_csv_policy_row(raw: view str) -> Option<(str, Vec<str>)> {
+    let bytes: [u8] = raw
+    let n: u64 = bytes.len
+    let s: u64 = 0u64
+    while s < n && bytes[s] <= 32u8 && is_ws(bytes[s]) { s += 1u64 }
+    while n > s && bytes[n - 1u64] <= 32u8 && is_ws(bytes[n - 1u64]) { n -= 1u64 }
+    if s >= n || bytes[s] == '#' {
+        return .None
+    }
+    let line: view str = raw[s..n]
+    let lb: [u8] = line
+    let ln: u64 = lb.len
+    if lb[0u64] == '"' {
+        let Some(tokens) = parse_csv_line(line.to_owned()) else { return .None }
+        if tokens.is_empty() { return .None }
+        let ptype: str = tokens[0u64].clone()
+        let rule: Vec<str> = Vec.with_capacity(if tokens.len() > 0u64 { tokens.len() - 1u64 } else { 0u64 })
+        for k in 1u64..tokens.len() {
+            rule.push(tokens[k].clone())
+        }
+        return .Some((move ptype, move rule))
+    }
+
+    let c0: u64 = 0u64
+    while c0 < ln && lb[c0] != ',' {
+        c0 += 1u64
+    }
+    let pt_end: u64 = c0
+    while pt_end > 0u64 && lb[pt_end - 1u64] <= 32u8 && is_ws(lb[pt_end - 1u64]) {
+        pt_end -= 1u64
+    }
+    let ptype: str = line[0u64..pt_end].clone()
+    let rule: Vec<str> = Vec.with_capacity(4u64)
+    if c0 >= ln {
+        return .Some((move ptype, move rule))
+    }
+
+    let pos: Option<u64> = .Some(c0 + 1u64)
+    while pos is .Some(p) {
+        let cur: u64 = p
+        while cur < ln && lb[cur] <= 32u8 && is_ws(lb[cur]) {
+            cur += 1u64
+        }
+        if cur < ln && lb[cur] == '"' {
+            match parse_quoted_csv_field(line, cur) {
+                .Value { value, next_pos } => {
+                    rule.push(move value)
+                    pos = next_pos
+                    continue
+                },
+                .Unclosed => {
+                    let end: u64 = ln
+                    while end > cur && lb[end - 1u64] <= 32u8 && is_ws(lb[end - 1u64]) { end -= 1u64 }
+                    rule.push(line[cur..end].clone())
+                    pos = .None
+                    continue
+                },
+                .NotQuoted => {},
+            }
+        }
+        let j: u64 = cur
+        while j < ln && lb[j] != ',' {
+            j += 1u64
+        }
+        let end: u64 = j
+        while end > cur && lb[end - 1u64] <= 32u8 && is_ws(lb[end - 1u64]) { end -= 1u64 }
+        rule.push(line[cur..end].clone())
+        pos = if j < ln { .Some(j + 1u64) } else { .None }
+    }
+    .Some((move ptype, move rule))
 }
 
 /// Returns `true` if `field` requires CSV double-quoting on export.
@@ -161,28 +225,159 @@ pub fn format_csv_line(ptype: str, rule: [str]) -> str {
     out
 }
 
-/// Loads all policies from a CSV text into `model`, validating policy types.
+/// Loads all policies from a CSV text into `model` with single-pass fused line/field scanning,
+/// zero `ptype` string allocation for `"p"`/`"g"`, cached assertion indices, and pre-reserved capacity.
+@overflow(wrap)
 pub fn load_policy_csv(mut model: Model, csv_text: str) fails { CasbinError } {
-    let lines: Vec<str> = split_lines_raw(csv_text)
-    for i in 0u64..lines.len() {
-        let Some(tokens) = parse_csv_line(lines[i]) else { continue }
-        if tokens.is_empty() || tokens[0u64].is_empty() {
-            fail CasbinError.PolicyError { message: "missing policy type at line ${i + 1u64}" }
+    let clean: view str = strip_utf8_bom(csv_text)
+    let bytes: [u8] = clean
+    let n: u64 = bytes.len
+    if n == 0u64 { return }
+
+    // Pre-size default "p" and "g" assertions based on rough byte estimate to avoid growth reallocs.
+    let p_idx_opt: Option<u64> = model.p.index_of_str_opt("p")
+    let g_idx_opt: Option<u64> = model.g.index_of_str_opt("g")
+    let est_rows: u64 = n / 32u64
+    if est_rows > 8u64 {
+        if p_idx_opt is .Some(pi) {
+            let pvals: [Assertion] = model.p.values_view_mut()
+            assertion_reserve_policies(mut pvals[pi], est_rows)
         }
-        let ptype: str = tokens[0u64].clone()
-        let first: u8 = ptype.byte(0u64)
-        let sec: str = if first == 'p' {
-            "p"
-        } else if first == 'g' {
-            "g"
-        } else {
+        if g_idx_opt is .Some(gi) {
+            let gvals: [Assertion] = model.g.values_view_mut()
+            assertion_reserve_policies(mut gvals[gi], est_rows / 2u64 + 8u64)
+        }
+    }
+
+    let pos: u64 = 0u64
+    let line_no: u64 = 0u64
+    while pos < n {
+        line_no += 1u64
+        // Skip leading spaces/tabs on this line.
+        let cur: u64 = pos
+        while cur < n && (bytes[cur] == ' ' || bytes[cur] == '\t') {
+            cur += 1u64
+        }
+        if cur >= n { break }
+        let b0: u8 = bytes[cur]
+        if b0 == '\n' {
+            pos = cur + 1u64
             continue
         }
-        let rule: Vec<str> = Vec.with_capacity(tokens.len() - 1u64)
-        for j in 1u64..tokens.len() {
-            rule.push(tokens[j].clone())
+        if b0 == '\r' {
+            pos = if cur + 1u64 < n && bytes[cur + 1u64] == '\n' { cur + 2u64 } else { cur + 1u64 }
+            continue
         }
-        let _ = model.add_policy(sec, ptype, move rule)
+        if b0 == '#' {
+            let nl: u64 = scan_line_end(bytes, cur)
+            pos = if nl < n { nl + 1u64 } else { n }
+            continue
+        }
+
+        // Fast unquoted single-pass path (common case for all standard policy CSV files).
+        if b0 != '"' {
+            let pt_start: u64 = cur
+            while cur < n && bytes[cur] != ',' && bytes[cur] != '\n' && bytes[cur] != '\r' {
+                cur += 1u64
+            }
+            let pt_end: u64 = cur
+            while pt_end > pt_start && (bytes[pt_end - 1u64] == ' ' || bytes[pt_end - 1u64] == '\t') {
+                pt_end -= 1u64
+            }
+            let pt_len: u64 = pt_end - pt_start
+            if pt_len == 0u64 {
+                fail CasbinError.PolicyError { message: "missing policy type at line ${line_no}" }
+            }
+
+            let rule: Vec<str> = Vec.with_capacity(4u64)
+            let hit_quote: bool = false
+            while cur < n && bytes[cur] == ',' {
+                cur += 1u64
+                while cur < n && (bytes[cur] == ' ' || bytes[cur] == '\t') {
+                    cur += 1u64
+                }
+                if cur < n && bytes[cur] == '"' {
+                    hit_quote = true
+                    break
+                }
+                let fs: u64 = cur
+                while cur < n && bytes[cur] != ',' && bytes[cur] != '\n' && bytes[cur] != '\r' {
+                    cur += 1u64
+                }
+                let fe: u64 = cur
+                while fe > fs && (bytes[fe - 1u64] == ' ' || bytes[fe - 1u64] == '\t') {
+                    fe -= 1u64
+                }
+                rule.push(clean[fs..fe].clone())
+            }
+
+            if !hit_quote {
+                // Advance past line ending (`\r\n` or `\n`).
+                if cur < n && bytes[cur] == '\r' {
+                    cur += 1u64
+                }
+                if cur < n && bytes[cur] == '\n' {
+                    cur += 1u64
+                }
+                pos = cur
+
+                if pt_len == 1u64 && bytes[pt_start] == 'p' {
+                    if p_idx_opt is .Some(pi) {
+                        let pvals: [Assertion] = model.p.values_view_mut()
+                        let _ = pvals[pi].add_policy(move rule)
+                    }
+                    continue
+                }
+                if pt_len == 1u64 && bytes[pt_start] == 'g' {
+                    if g_idx_opt is .Some(gi) {
+                        let gvals: [Assertion] = model.g.values_view_mut()
+                        let _ = gvals[gi].add_policy(move rule)
+                    }
+                    continue
+                }
+                let ptype_v: view str = clean[pt_start..pt_end]
+                let first: u8 = bytes[pt_start]
+                if first == 'p' {
+                    let _ = model.add_policy("p", ptype_v.to_owned(), move rule)
+                } else if first == 'g' {
+                    let _ = model.add_policy("g", ptype_v.to_owned(), move rule)
+                }
+                continue
+            }
+        }
+
+        // Quoted-field fallback: scan to end of line and delegate to full RFC-style CSV parser.
+        let nl: u64 = scan_line_end(bytes, pos)
+        let trim_e: u64 = if nl > pos && bytes[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        let line: view str = clean[pos..trim_e]
+        pos = if nl < n { nl + 1u64 } else { n }
+
+        let Some(row_pair) = parse_csv_policy_row(line) else { continue }
+        let ptype: str = move row_pair.0
+        let rule: Vec<str> = move row_pair.1
+        if ptype.is_empty() {
+            fail CasbinError.PolicyError { message: "missing policy type at line ${line_no}" }
+        }
+        if ptype == "p" {
+            if p_idx_opt is .Some(pi) {
+                let pvals: [Assertion] = model.p.values_view_mut()
+                let _ = pvals[pi].add_policy(move rule)
+            }
+            continue
+        }
+        if ptype == "g" {
+            if g_idx_opt is .Some(gi) {
+                let gvals: [Assertion] = model.g.values_view_mut()
+                let _ = gvals[gi].add_policy(move rule)
+            }
+            continue
+        }
+        let first: u8 = ptype.byte(0u64)
+        if first == 'p' {
+            let _ = model.add_policy("p", ptype, move rule)
+        } else if first == 'g' {
+            let _ = model.add_policy("g", ptype, move rule)
+        }
     }
 }
 
@@ -190,13 +385,24 @@ pub fn load_policy_csv(mut model: Model, csv_text: str) fails { CasbinError } {
 /// Returns `true` if any policy row was filtered out.
 pub fn load_filtered_policy_csv(mut model: Model, csv_text: str, filter: PolicyFilter) -> bool fails { CasbinError } {
     let filtered_any: bool = false
-    let lines: Vec<str> = split_lines_raw(csv_text)
-    for i in 0u64..lines.len() {
-        let Some(tokens) = parse_csv_line(lines[i]) else { continue }
-        if tokens.is_empty() || tokens[0u64].is_empty() {
-            fail CasbinError.PolicyError { message: "missing policy type at line ${i + 1u64}" }
+    let clean: view str = strip_utf8_bom(csv_text)
+    let bytes: [u8] = clean
+    let n: u64 = bytes.len
+    let pos: u64 = 0u64
+    let line_no: u64 = 0u64
+    while pos < n {
+        line_no += 1u64
+        let nl: u64 = scan_line_end(bytes, pos)
+        let trim_e: u64 = if nl > pos && bytes[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        let line: view str = clean[pos..trim_e]
+        pos = if nl < n { nl + 1u64 } else { n }
+
+        let Some(row_pair) = parse_csv_policy_row(line) else { continue }
+        let ptype: str = move row_pair.0
+        let rule: Vec<str> = move row_pair.1
+        if ptype.is_empty() {
+            fail CasbinError.PolicyError { message: "missing policy type at line ${line_no}" }
         }
-        let ptype: str = tokens[0u64].clone()
         let first: u8 = ptype.byte(0u64)
         let sec: str = if first == 'p' {
             "p"
@@ -204,10 +410,6 @@ pub fn load_filtered_policy_csv(mut model: Model, csv_text: str, filter: PolicyF
             "g"
         } else {
             continue
-        }
-        let rule: Vec<str> = Vec.with_capacity(tokens.len() - 1u64)
-        for j in 1u64..tokens.len() {
-            rule.push(tokens[j].clone())
         }
         let filter_slice: [str] = if sec == "p" { filter.p.view_of() } else { filter.g.view_of() }
         if rule_matches_filter(rule.view_of(), 0u64, filter_slice) {
