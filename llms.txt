@@ -1,0 +1,30 @@
+# casbin (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Apache Casbin PERM authorization engine (ACL, RBAC, RBAC with domains, ABAC, priority, keyMatch/ipMatch/globMatch/regexMatch)
+
+- Version: v0.2.0
+- Package name: casbin
+- Install: `blood pkg add github:Blood-Libs/casbin@v0.2.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/casbin
+- Docs: https://blood-libs.github.io/casbin/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.038 ms vs Rust 1.209 ms (31.45x Rust/Blood)
+- WASM32: Blood 0.068 ms (Rust N/A freestanding)
+- Native ELF: Blood 1238.6 KiB vs Rust 2922.3 KiB (-58%)
+- Peak RSS: Blood 2660 KiB vs Rust 5248 KiB (-49%)
+
+## Modules (9 source files, 9354 LOC, 33 pub fn)
+- `adapter.blood` (493 LOC, 5 pub fn, 2 pub types)
+- `builtins.blood` (789 LOC, 20 pub fn, 0 pub types)
+- `enforcer.blood` (2133 LOC, 0 pub fn, 2 pub types)
+- `error.blood` (149 LOC, 0 pub fn, 1 pub types)
+- `lib.blood` (14 LOC, 0 pub fn, 1 pub types)
+- `matcher.blood` (1615 LOC, 1 pub fn, 2 pub types)
+- `model.blood` (931 LOC, 4 pub fn, 4 pub types)
+- `role_manager.blood` (1165 LOC, 1 pub fn, 1 pub types)
+- `value.blood` (279 LOC, 2 pub fn, 1 pub types)
